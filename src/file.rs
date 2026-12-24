@@ -2,6 +2,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
+use crate::compression::{Compressed, HEADER_XATTR};
 use crate::tree::{Cursor, Key, Space, Tree};
 use crate::volume::RecordKey;
 use crate::{Device, Error, ROOT_INODE, Result, Volume};
@@ -59,6 +60,7 @@ pub struct Inode {
     pub changed: u64,
     pub accessed: u64,
     stream: u64,
+    compressed: Option<Compressed>,
 }
 
 impl Inode {
@@ -69,6 +71,7 @@ impl Inode {
             id,
             parent: u64_at(val, 0)?,
             stream: u64_at(val, 8)?,
+            compressed: None,
             created: u64_at(val, 16)?,
             modified: u64_at(val, 24)?,
             changed: u64_at(val, 32)?,
@@ -182,7 +185,7 @@ impl<D: Device> Iterator for ReadDir<'_, D> {
     }
 }
 
-enum XattrData {
+pub(crate) enum XattrData {
     Embedded(Vec<u8>),
     Stream { id: u64, size: u64 },
 }
@@ -247,9 +250,15 @@ struct Extent {
 
 impl<'c, D: Device> Volume<'c, D> {
     pub fn inode(&self, id: u64) -> Result<Inode> {
-        Group::open(self, id, RecordKey::INODE)?
+        let mut inode = Group::open(self, id, RecordKey::INODE)?
             .next(|_, val| Inode::parse(id, val))
-            .unwrap_or(Err(Error::NotFound))
+            .unwrap_or(Err(Error::NotFound))?;
+        if inode.is_compressed() && inode.kind == FileKind::Regular {
+            let header = Compressed::parse(&self.xattr(id, HEADER_XATTR)?)?;
+            inode.size = header.size;
+            inode.compressed = Some(header);
+        }
+        Ok(inode)
     }
 
     pub fn read_dir(&self, id: u64) -> Result<ReadDir<'c, D>> {
@@ -276,10 +285,10 @@ impl<'c, D: Device> Volume<'c, D> {
     }
 
     pub fn read(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if inode.is_compressed() {
-            return Err(Error::Unsupported("compressed file"));
+        match &inode.compressed {
+            Some(file) => self.read_compressed(inode.id, file, offset, buf),
+            None => self.read_stream(inode.stream, inode.size, offset, buf),
         }
-        self.read_stream(inode.stream, inode.size, offset, buf)
     }
 
     pub fn xattrs(&self, id: u64) -> Result<Xattrs<'c, D>> {
@@ -288,27 +297,32 @@ impl<'c, D: Device> Volume<'c, D> {
         })
     }
 
-    pub fn xattr(&self, id: u64, name: &str) -> Result<Vec<u8>> {
+    pub(crate) fn xattr_source(&self, id: u64, name: &str) -> Result<XattrData> {
         let mut group = Group::open(self, id, RecordKey::XATTR)?;
         while let Some(found) = group.next(|key, val| {
             (xattr_name(key)? == name.as_bytes())
                 .then(|| xattr_data(val))
                 .transpose()
         }) {
-            match found? {
-                None => {}
-                Some(XattrData::Embedded(data)) => return Ok(data),
-                Some(XattrData::Stream { id, size }) => {
-                    if size > MAX_XATTR {
-                        return Err(Error::Unsupported("extended attribute size"));
-                    }
-                    let mut data = zeroed(size as usize)?;
-                    self.read_stream(id, size, 0, &mut data)?;
-                    return Ok(data);
-                }
+            if let Some(data) = found? {
+                return Ok(data);
             }
         }
         Err(Error::NotFound)
+    }
+
+    pub fn xattr(&self, id: u64, name: &str) -> Result<Vec<u8>> {
+        match self.xattr_source(id, name)? {
+            XattrData::Embedded(data) => Ok(data),
+            XattrData::Stream { size, .. } if size > MAX_XATTR => {
+                Err(Error::Unsupported("extended attribute size"))
+            }
+            XattrData::Stream { id, size } => {
+                let mut data = zeroed(size as usize)?;
+                self.read_stream(id, size, 0, &mut data)?;
+                Ok(data)
+            }
+        }
     }
 
     pub fn read_link(&self, id: u64) -> Result<String> {
@@ -356,7 +370,13 @@ impl<'c, D: Device> Volume<'c, D> {
         }))
     }
 
-    fn read_stream(&self, stream: u64, size: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    pub(crate) fn read_stream(
+        &self,
+        stream: u64,
+        size: u64,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
         let total = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
         let total = total.min(buf.len());
         let mut rest = buf.get_mut(..total).unwrap_or_default();

@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod block;
+mod compression;
 mod container;
 mod error;
 mod file;

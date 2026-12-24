@@ -9,3 +9,6 @@ unsafe_code = "forbid"
 
 [profile.test]
 opt-level = 2
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false }

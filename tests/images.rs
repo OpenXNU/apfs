@@ -296,8 +296,18 @@ fn corrupt(image: &mut [u8], blocks: &[usize], random: &mut Random) -> Vec<(usiz
 #[test]
 #[ignore = "needs MKAPFS and APFSRW"]
 fn survives_corruption() {
+    corrupt_rounds(build_image("corrupt", &sample_tree()));
+}
+
+#[test]
+#[ignore = "needs APFS_IMAGE"]
+fn survives_corruption_of_given_image() {
+    let path = std::env::var("APFS_IMAGE").expect("APFS_IMAGE is not set");
+    corrupt_rounds(fs::read(path).unwrap());
+}
+
+fn corrupt_rounds(image: Vec<u8>) {
     let rounds: usize = std::env::var("FUZZ_ROUNDS").map_or(2000, |value| value.parse().unwrap());
-    let image = build_image("corrupt", &sample_tree());
     let blocks: Vec<usize> = image
         .as_chunks::<BLOCK>()
         .0
