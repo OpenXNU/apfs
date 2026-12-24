@@ -7,6 +7,7 @@
 #define APFS_MAX_VOLUMES 100
 #define APFS_NAME_MAX 1023
 #define APFS_ROOT_INO 2
+#define APFS_FLAG_COMPRESSED 0x20
 
 enum apfs_error {
 	APFS_OK = 0,
@@ -97,6 +98,7 @@ typedef int (*apfs_name_fn)(void *arg, const char *name, size_t len);
 int apfs_container_open(struct apfs_container *c, const struct apfs_io *io);
 int apfs_volume_open(struct apfs_volume *v, struct apfs_container *c, uint32_t index);
 int apfs_volume_sealed(const struct apfs_volume *v);
+int apfs_volume_supported(const struct apfs_volume *v);
 int apfs_snapshot_list(struct apfs_volume *v, apfs_snapshot_fn fn, void *arg);
 int apfs_snapshot_open(struct apfs_volume *out, struct apfs_volume *live, const char *name);
 
