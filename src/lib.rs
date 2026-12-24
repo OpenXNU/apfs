@@ -16,6 +16,7 @@ mod compression;
 mod container;
 mod error;
 mod file;
+mod lzfse;
 mod omap;
 mod tree;
 mod volume;
