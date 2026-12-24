@@ -16,6 +16,7 @@ mod compression;
 mod container;
 mod error;
 mod file;
+mod lzbitmap;
 mod lzfse;
 mod omap;
 mod seal;

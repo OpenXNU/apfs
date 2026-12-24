@@ -8,6 +8,7 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress};
 
 use crate::block::{array_at, u32_at, u64_at, zeroed};
 use crate::file::XattrData;
+use crate::lzbitmap::unpack_lzbitmap;
 use crate::lzfse::{unpack_lzfse, unpack_lzvn};
 use crate::{Device, Error, Result, Volume};
 
@@ -20,6 +21,7 @@ const MAX_PACKED_CHUNK: usize = CHUNK + 4096;
 const ZLIB_RAW_MARK: u8 = 0x0f;
 const LZVN_RAW_MARK: u8 = 0x06;
 const LZFSE_FIRST_BYTE: u8 = b'b';
+const LZBITMAP_FIRST_BYTE: u8 = b'Z';
 
 const INLINE_ZLIB: u32 = 3;
 const FORK_ZLIB: u32 = 4;
@@ -28,12 +30,15 @@ const FORK_LZVN: u32 = 8;
 const INLINE_RAW: u32 = 9;
 const INLINE_LZFSE: u32 = 11;
 const FORK_LZFSE: u32 = 12;
+const INLINE_LZBITMAP: u32 = 13;
+const FORK_LZBITMAP: u32 = 14;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Codec {
     Zlib,
     Lzvn,
     Lzfse,
+    Lzbitmap,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +80,7 @@ impl Codec {
             Self::Zlib => mark & ZLIB_RAW_MARK == ZLIB_RAW_MARK,
             Self::Lzvn => *mark == LZVN_RAW_MARK,
             Self::Lzfse => *mark != LZFSE_FIRST_BYTE,
+            Self::Lzbitmap => *mark != LZBITMAP_FIRST_BYTE,
         };
         if is_raw {
             let raw = raw
@@ -87,6 +93,7 @@ impl Codec {
             Self::Zlib => inflate(packed, out),
             Self::Lzvn => unpack_lzvn(packed, out),
             Self::Lzfse => unpack_lzfse(packed, out),
+            Self::Lzbitmap => unpack_lzbitmap(packed, out),
         }
     }
 }
@@ -113,10 +120,13 @@ impl<D: Device> Volume<'_, D> {
             INLINE_ZLIB | FORK_ZLIB => Some(Codec::Zlib),
             INLINE_LZVN | FORK_LZVN => Some(Codec::Lzvn),
             INLINE_LZFSE | FORK_LZFSE => Some(Codec::Lzfse),
+            INLINE_LZBITMAP | FORK_LZBITMAP => Some(Codec::Lzbitmap),
             INLINE_RAW => None,
             _ => return Err(Error::Unsupported("compression type")),
         };
-        if let (Some(codec), FORK_ZLIB | FORK_LZVN | FORK_LZFSE) = (codec, file.kind) {
+        if let (Some(codec), FORK_ZLIB | FORK_LZVN | FORK_LZFSE | FORK_LZBITMAP) =
+            (codec, file.kind)
+        {
             let fork = self.xattr_source(id, FORK_XATTR)?;
             return self.read_fork(&fork, codec, file.size, offset, buf);
         }

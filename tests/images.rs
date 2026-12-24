@@ -364,3 +364,47 @@ fn rejects_other_data() {
     assert_eq!(open(&[]), Some(apfs::Error::Read));
     assert_eq!(open(&[0; 8192]), Some(apfs::Error::NotApfs));
 }
+
+#[test]
+#[ignore = "needs SEALED_IMAGE, a container whose first volume is sealed"]
+fn detects_changes_under_a_seal() {
+    let path = std::env::var("SEALED_IMAGE").expect("SEALED_IMAGE is not set");
+    let mut image = std::fs::read(path).unwrap();
+    let check = |image: &[u8]| {
+        let container = Container::open(Memory::new(image, u32::MAX))?;
+        container.volume(0)?.check_seal()
+    };
+    let before = check(&image).unwrap();
+    assert!(before.nodes > 1 && before.segments > 0);
+
+    let volume_file = {
+        let container = Container::open(Memory::new(&image, u32::MAX)).unwrap();
+        let volume = container.volume(0).unwrap();
+        let mut found = None;
+        let mut pending = vec![ROOT_INODE];
+        while let Some(directory) = pending.pop() {
+            for entry in volume.read_dir(directory).unwrap() {
+                let inode = volume.inode(entry.unwrap().inode).unwrap();
+                if inode.kind == FileKind::Directory {
+                    pending.push(inode.id);
+                } else if inode.kind == FileKind::Regular
+                    && !inode.is_compressed()
+                    && inode.size >= 256
+                {
+                    let mut data = vec![0; inode.size.min(4096) as usize];
+                    volume.read(&inode, 0, &mut data).unwrap();
+                    found = Some((inode.id, data));
+                }
+            }
+        }
+        found.unwrap()
+    };
+    let (id, data) = volume_file;
+    let block = image
+        .chunks(4096)
+        .position(|block| block.starts_with(&data))
+        .unwrap();
+    image[block * 4096 + 100] ^= 1;
+    let after = check(&image).unwrap();
+    assert!(after.damaged.contains(&id) || after.damaged.len() > before.damaged.len());
+}

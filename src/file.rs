@@ -1,7 +1,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
 
 use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
 use crate::compression::{Compressed, HEADER_XATTR};
@@ -189,20 +189,54 @@ fn fold_case(letter: char) -> impl Iterator<Item = char> {
     fixed.into_iter().chain(folded.flat_map(char::to_lowercase))
 }
 
-fn normalized(name: &str, fold: bool) -> impl Iterator<Item = char> {
-    name.nfd()
-        .flat_map(move |letter| {
-            let folded = fold.then(|| fold_case(letter));
-            folded
-                .into_iter()
-                .flatten()
-                .chain((!fold).then_some(letter))
-        })
-        .nfd()
+struct Letters(Vec<char>);
+
+impl Letters {
+    fn push(&mut self, letter: char) -> Result<()> {
+        let mut result = Ok(());
+        decompose_canonical(letter, |part| {
+            if self.0.try_reserve(1).is_ok() {
+                self.0.push(part);
+            } else {
+                result = Err(Error::OutOfMemory);
+            }
+        });
+        result
+    }
+
+    /// Puts combining marks in canonical order without the large buffers of a library sort.
+    fn order(&mut self) {
+        let class = |letter: Option<&char>| letter.map_or(0, |c| canonical_combining_class(*c));
+        for end in 1..self.0.len() {
+            let mark = class(self.0.get(end));
+            let mut at = end;
+            while mark != 0 && at > 0 && class(self.0.get(at - 1)) > mark {
+                self.0.swap(at - 1, at);
+                at -= 1;
+            }
+        }
+    }
 }
 
-fn name_hash(name: &str, fold: bool) -> u32 {
-    let hash = normalized(name, fold)
+fn normalized(name: &str, fold: bool) -> Result<Vec<char>> {
+    let mut letters = Letters(Vec::new());
+    name.chars().try_for_each(|letter| letters.push(letter))?;
+    letters.order();
+    if fold {
+        let mut folded = Letters(Vec::new());
+        letters
+            .0
+            .into_iter()
+            .flat_map(fold_case)
+            .try_for_each(|letter| folded.push(letter))?;
+        folded.order();
+        letters = folded;
+    }
+    Ok(letters.0)
+}
+
+fn hash_letters(letters: impl Iterator<Item = char>) -> u32 {
+    let hash = letters
         .flat_map(|letter| u32::from(letter).to_le_bytes())
         .fold(u32::MAX, |crc, byte| {
             (0..8).fold(crc ^ u32::from(byte), |crc, _| {
@@ -212,8 +246,25 @@ fn name_hash(name: &str, fold: bool) -> u32 {
     hash << 10
 }
 
-fn same_name(left: &str, right: &str, fold: bool) -> bool {
-    left == right || normalized(left, fold).eq(normalized(right, fold))
+fn name_hash(name: &str, fold: bool) -> Result<u32> {
+    if !name.is_ascii() {
+        return Ok(hash_letters(normalized(name, fold)?.into_iter()));
+    }
+    Ok(if fold {
+        hash_letters(name.chars().map(|letter| letter.to_ascii_lowercase()))
+    } else {
+        hash_letters(name.chars())
+    })
+}
+
+fn same_name(left: &str, right: &str, fold: bool) -> Result<bool> {
+    if left == right || (fold && left.eq_ignore_ascii_case(right)) {
+        return Ok(true);
+    }
+    if left.is_ascii() && right.is_ascii() {
+        return Ok(false);
+    }
+    Ok(normalized(left, fold)? == normalized(right, fold)?)
 }
 
 fn dir_entry(key: &[u8], val: &[u8], hashed: bool) -> Result<DirEntry> {
@@ -336,20 +387,20 @@ impl<'c, D: Device> Volume<'c, D> {
         if self.has_hashed_names() {
             return self.lookup_hashed(directory, name, fold);
         }
-        self.read_dir(directory)?
-            .find(|entry| {
-                entry
-                    .as_ref()
-                    .map_or(true, |entry| same_name(&entry.name, name, fold))
-            })
-            .unwrap_or(Err(Error::NotFound))
+        for entry in self.read_dir(directory)? {
+            let entry = entry?;
+            if same_name(&entry.name, name, fold)? {
+                return Ok(entry);
+            }
+        }
+        Err(Error::NotFound)
     }
 
     fn lookup_hashed(&self, directory: u64, name: &str, fold: bool) -> Result<DirEntry> {
         let target = NameKey {
             id: directory,
             kind: RecordKey::DIR_ENTRY,
-            hash: name_hash(name, fold),
+            hash: name_hash(name, fold)?,
         };
         let mut cursor = self.records()?.ceil(&target)?.ok_or(Error::NotFound)?;
         loop {
@@ -358,7 +409,7 @@ impl<'c, D: Device> Volume<'c, D> {
                 return Err(Error::NotFound);
             }
             let entry = dir_entry(raw.get(8..).unwrap_or_default(), val, true)?;
-            if same_name(&entry.name, name, fold) {
+            if same_name(&entry.name, name, fold)? {
                 return Ok(entry);
             }
             if !cursor.advance::<NameKey>()? {
@@ -521,12 +572,26 @@ mod tests {
     fn names_fold_only_when_asked() {
         assert_eq!(name_hash("System", true), name_hash("sYSTEM", true));
         assert_ne!(name_hash("System", false), name_hash("sYSTEM", false));
-        assert_eq!(name_hash("System", false) >> 10, 0x0019_334c);
+        assert_eq!(name_hash("System", false).unwrap() >> 10, 0x0019_334c);
         assert_eq!(name_hash("\u{e9}", false), name_hash("e\u{301}", false));
-        assert!(same_name("\u{e9}", "e\u{301}", false));
-        assert!(same_name("stra\u{df}e", "STRASSE", true));
-        assert!(same_name("\u{c9}t\u{e9}", "\u{e9}T\u{c9}", true));
-        assert!(!same_name("a", "A", false));
+        assert!(same_name("\u{e9}", "e\u{301}", false).unwrap());
+        assert!(same_name("stra\u{df}e", "STRASSE", true).unwrap());
+        assert!(same_name("\u{c9}t\u{e9}", "\u{e9}T\u{c9}", true).unwrap());
+        assert!(!same_name("a", "A", false).unwrap());
+    }
+
+    #[test]
+    fn normalization_matches_the_library() {
+        use unicode_normalization::UnicodeNormalization;
+        for name in [
+            "a\u{301}\u{323}\u{307}b\u{5b0}\u{5bc}\u{5b7}",
+            "\u{1e69}\u{ac01}\u{1fc3}\u{345}\u{301}",
+            "\u{323}\u{301}\u{308}\u{30a}\u{327}",
+        ] {
+            assert!(normalized(name, false).unwrap().into_iter().eq(name.nfd()));
+            let folded = name.nfd().flat_map(fold_case).nfd();
+            assert!(normalized(name, true).unwrap().into_iter().eq(folded));
+        }
     }
 
     #[test]
