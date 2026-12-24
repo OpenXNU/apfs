@@ -13,3 +13,7 @@ opt-level = 2
 
 [dependencies]
 miniz_oxide = { version = "0.8", default-features = false }
+unicode-normalization = { version = "0.1.26", default-features = false }
+
+[dev-dependencies]
+caseless = "0.2.2"

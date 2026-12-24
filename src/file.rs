@@ -1,12 +1,15 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
 use crate::compression::{Compressed, HEADER_XATTR};
 use crate::tree::{Cursor, Key, Space, Tree};
 use crate::volume::RecordKey;
 use crate::{Device, Error, ROOT_INODE, Result, Volume};
 
+const NAME_HASH: u32 = !0x3ff;
 const FIELD_STREAM: u8 = 8;
 const FIELD_DEVICE: u8 = 14;
 const FLAG_COMPRESSED: u32 = 0x20;
@@ -166,7 +169,7 @@ impl Key for NameKey {
     fn parse(raw: &[u8]) -> Result<Self> {
         let RecordKey { id, kind, .. } = RecordKey::parse(raw)?;
         let hash = if kind == RecordKey::DIR_ENTRY {
-            u32_at(raw, 8)?
+            u32_at(raw, 8)? & NAME_HASH
         } else {
             0
         };
@@ -174,29 +177,43 @@ impl Key for NameKey {
     }
 }
 
+fn fold_case(letter: char) -> impl Iterator<Item = char> {
+    let (fixed, letter) = match letter {
+        '\u{131}' | '\u{13a0}'..='\u{13f5}' => (Some(letter), None),
+        '\u{13f8}'..='\u{13fd}' => (char::from_u32(letter as u32 - 8), None),
+        '\u{ab70}'..='\u{abbf}' => (char::from_u32(letter as u32 - 0x97d0), None),
+        '\u{1e9e}' => (None, Some('\u{df}')),
+        _ => (None, Some(letter)),
+    };
+    let folded = letter.into_iter().flat_map(char::to_uppercase);
+    fixed.into_iter().chain(folded.flat_map(char::to_lowercase))
+}
+
+fn normalized(name: &str, fold: bool) -> impl Iterator<Item = char> {
+    name.nfd()
+        .flat_map(move |letter| {
+            let folded = fold.then(|| fold_case(letter));
+            folded
+                .into_iter()
+                .flatten()
+                .chain((!fold).then_some(letter))
+        })
+        .nfd()
+}
+
 fn name_hash(name: &str, fold: bool) -> u32 {
-    let hash = name.bytes().fold(u32::MAX, |crc, byte| {
-        let byte = if fold {
-            byte.to_ascii_lowercase()
-        } else {
-            byte
-        };
-        [byte, 0, 0, 0].iter().fold(crc, |crc, byte| {
-            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+    let hash = normalized(name, fold)
+        .flat_map(|letter| u32::from(letter).to_le_bytes())
+        .fold(u32::MAX, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
                 (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg())
             })
-        })
-    });
-    (hash << 10) | (name.len() as u32 + 1)
+        });
+    hash << 10
 }
 
 fn same_name(left: &str, right: &str, fold: bool) -> bool {
-    left == right
-        || fold
-            && left
-                .chars()
-                .flat_map(char::to_lowercase)
-                .eq(right.chars().flat_map(char::to_lowercase))
+    left == right || normalized(left, fold).eq(normalized(right, fold))
 }
 
 fn dir_entry(key: &[u8], val: &[u8], hashed: bool) -> Result<DirEntry> {
@@ -316,7 +333,7 @@ impl<'c, D: Device> Volume<'c, D> {
 
     pub fn lookup(&self, directory: u64, name: &str) -> Result<DirEntry> {
         let fold = self.is_case_insensitive();
-        if self.has_hashed_names() && name.is_ascii() {
+        if self.has_hashed_names() {
             return self.lookup_hashed(directory, name, fold);
         }
         self.read_dir(directory)?
@@ -488,10 +505,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folding_matches_unicode() {
+        use caseless::Caseless;
+        let mut wrong = String::new();
+        // Later letters are newer than the Unicode version of the reference table.
+        for letter in '\0'..'\u{a7c0}' {
+            if !fold_case(letter).eq(core::iter::once(letter).default_case_fold()) {
+                wrong.push(letter);
+            }
+        }
+        assert_eq!(wrong, "");
+    }
+
+    #[test]
     fn names_fold_only_when_asked() {
         assert_eq!(name_hash("System", true), name_hash("sYSTEM", true));
         assert_ne!(name_hash("System", false), name_hash("sYSTEM", false));
-        assert_eq!(name_hash("System", true) & 0x3ff, 7);
+        assert_eq!(name_hash("System", false) >> 10, 0x0019_334c);
+        assert_eq!(name_hash("\u{e9}", false), name_hash("e\u{301}", false));
+        assert!(same_name("\u{e9}", "e\u{301}", false));
+        assert!(same_name("stra\u{df}e", "STRASSE", true));
         assert!(same_name("\u{c9}t\u{e9}", "\u{e9}T\u{c9}", true));
         assert!(!same_name("a", "A", false));
     }
