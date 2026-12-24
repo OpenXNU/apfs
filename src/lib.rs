@@ -18,6 +18,7 @@ mod error;
 mod file;
 mod lzfse;
 mod omap;
+mod seal;
 mod tree;
 mod volume;
 
@@ -25,6 +26,7 @@ pub use block::{Device, ReadError};
 pub use container::Container;
 pub use error::{Error, Result};
 pub use file::{DirEntry, FileKind, Inode, ReadDir, Xattrs};
+pub use seal::SealReport;
 pub use volume::{Snapshot, Snapshots, Volume};
 
 pub const ROOT_INODE: u64 = 2;

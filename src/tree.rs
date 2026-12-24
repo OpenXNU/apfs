@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
-use crate::block::{ObjectType, checksum_valid, has_type, u16_at, u32_at, u64_at};
+use crate::block::{ObjectType, array_at, checksum_valid, has_type, u16_at, u32_at, u64_at};
+use crate::seal::{Hash, hash};
 use crate::{Container, Device, Error, Result, omap};
 
 const DATA: usize = 56;
@@ -11,6 +12,7 @@ const NO_OFFSET: u16 = 0xffff;
 const NODE_ROOT: u16 = 0x01;
 const NODE_LEAF: u16 = 0x02;
 const NODE_FIXED: u16 = 0x04;
+const TREE_HASHED: u32 = 0x80;
 const TREE_NO_HEADER: u32 = 0x100;
 
 pub(crate) trait Key: Ord + Sized {
@@ -42,6 +44,7 @@ struct Shape {
     key_size: usize,
     val_size: usize,
     no_header: bool,
+    hashed: bool,
 }
 
 struct Node {
@@ -157,6 +160,64 @@ impl Node {
 }
 
 impl<'c, D: Device> Tree<'c, D> {
+    fn load_child(&self, node: &Node, index: usize) -> Result<Node> {
+        let child = node.child(index)?;
+        // Not documented: a hashed tree numbers its nodes relative to the root.
+        let oid = match self.space {
+            Space::Virtual { .. } if node.shape.hashed => self.root.checked_add(child),
+            _ => Some(child),
+        };
+        self.load(oid.ok_or(Error::Corrupt("tree node number"))?, Some(node))
+    }
+
+    /// Checks the hash of every node, passes all records to `visit` and returns the node count.
+    pub fn verify(
+        self,
+        root_hash: &Hash,
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
+    ) -> Result<u64> {
+        const BAD: Error = Error::Corrupt("tree node hash");
+        let root = self.load(self.root, None)?;
+        if !root.shape.hashed || hash(&root.data) != *root_hash {
+            return Err(BAD);
+        }
+        let mut nodes = 1;
+        let mut path = Vec::new();
+        path.try_reserve_exact(MAX_DEPTH)
+            .map_err(|_| Error::OutOfMemory)?;
+        path.push(Step {
+            node: root,
+            slot: 0,
+        });
+        while let Some(Step { node, slot }) = path.last_mut() {
+            if *slot >= node.count {
+                path.pop();
+                continue;
+            }
+            let index = *slot;
+            *slot += 1;
+            let (key, val) = node.record(index)?;
+            let val = val.unwrap_or_default();
+            if node.level == 0 {
+                visit(key, val)?;
+                continue;
+            }
+            let child = self.load_child(node, index)?;
+            if hash(&child.data) != array_at(val, 8)? {
+                return Err(BAD);
+            }
+            nodes += 1;
+            if nodes > self.container.block_count() {
+                return Err(BAD);
+            }
+            path.push(Step {
+                node: child,
+                slot: 0,
+            });
+        }
+        Ok(nodes)
+    }
+
     fn load(&self, oid: u64, parent: Option<&Node>) -> Result<Node> {
         let (block, mapped_no_header) = match self.space {
             Space::Physical => (oid, false),
@@ -191,10 +252,12 @@ impl<'c, D: Device> Tree<'c, D> {
                 if u32_at(&data, info + 4)? as usize != data.len() {
                     return Err(Error::Unsupported("tree node size"));
                 }
+                let flags = u32_at(&data, info)?;
                 let shape = Shape {
                     key_size: u32_at(&data, info + 8)? as usize,
                     val_size: u32_at(&data, info + 12)? as usize,
-                    no_header: u32_at(&data, info)? & TREE_NO_HEADER != 0,
+                    no_header: flags & TREE_NO_HEADER != 0,
+                    hashed: flags & TREE_HASHED != 0,
                 };
                 let node = Node::parse(data, shape, true)?;
                 if usize::from(node.level) >= MAX_DEPTH {
@@ -240,7 +303,7 @@ impl<'c, D: Device> Tree<'c, D> {
                     rank,
                 ));
             }
-            let child = self.load(node.child(slot)?, Some(&node))?;
+            let child = self.load_child(&node, slot)?;
             path.push(Step { node, slot });
             node = child;
         }
@@ -284,9 +347,7 @@ impl<D: Device> Cursor<'_, D> {
             }
         }
         while let Some(step) = self.path.last().filter(|step| step.node.level > 0) {
-            let node = self
-                .tree
-                .load(step.node.child(step.slot)?, Some(&step.node))?;
+            let node = self.tree.load_child(&step.node, step.slot)?;
             self.path.push(Step { node, slot: 0 });
         }
         self.leaves += 1;

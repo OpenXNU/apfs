@@ -23,6 +23,7 @@ pub(crate) enum ObjectType {
     TreeNode = 0x03,
     Omap = 0x0b,
     Volume = 0x0d,
+    Integrity = 0x1e,
 }
 
 const PHYSICAL: u32 = 0x4000_0000;

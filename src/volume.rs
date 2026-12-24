@@ -28,6 +28,7 @@ impl RecordKey {
     pub const XATTR: u8 = 4;
     pub const EXTENT: u8 = 8;
     pub const DIR_ENTRY: u8 = 9;
+    pub const FILE_INFO: u8 = 13;
 
     pub fn first(id: u64, kind: u8) -> Self {
         Self {
@@ -62,8 +63,9 @@ impl Key for RecordKey {
 pub struct Volume<'c, D> {
     pub(crate) container: &'c Container<D>,
     pub(crate) extent_tree: u64,
-    xid: u64,
-    omap_root: u64,
+    pub(crate) integrity: u64,
+    pub(crate) xid: u64,
+    pub(crate) omap_root: u64,
     root_tree: u64,
     root_physical: bool,
     snapshot_tree: u64,
@@ -112,6 +114,7 @@ impl<'c, D: Device> Volume<'c, D> {
             name: owned_str(name)?,
             role: u16_at(&sb, 964)?,
             group: array_at(&sb, 1008)?,
+            integrity: u64_at(&sb, 1024)?,
             extent_tree: u64_at(&sb, 1032)?,
         })
     }
