@@ -1,0 +1,409 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
+use crate::tree::{Cursor, Key, Space, Tree};
+use crate::volume::RecordKey;
+use crate::{Device, Error, ROOT_INODE, Result, Volume};
+
+const FIELD_STREAM: u8 = 8;
+const FIELD_DEVICE: u8 = 14;
+const FLAG_COMPRESSED: u32 = 0x20;
+const XATTR_STREAM: u16 = 0x1;
+const XATTR_EMBEDDED: u16 = 0x2;
+const SYMLINK_XATTR: &str = "com.apple.fs.symlink";
+const MAX_XATTR: u64 = 64 << 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Fifo,
+    CharDevice,
+    Directory,
+    BlockDevice,
+    Regular,
+    Symlink,
+    Socket,
+    Whiteout,
+}
+
+impl FileKind {
+    fn from_bits(bits: u16) -> Result<Self> {
+        Ok(match bits {
+            1 => Self::Fifo,
+            2 => Self::CharDevice,
+            4 => Self::Directory,
+            6 => Self::BlockDevice,
+            8 => Self::Regular,
+            10 => Self::Symlink,
+            12 => Self::Socket,
+            14 => Self::Whiteout,
+            _ => return Err(Error::Corrupt("file type")),
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Inode {
+    pub id: u64,
+    pub parent: u64,
+    pub kind: FileKind,
+    pub mode: u16,
+    pub size: u64,
+    pub links: u32,
+    pub flags: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub device: u32,
+    pub created: u64,
+    pub modified: u64,
+    pub changed: u64,
+    pub accessed: u64,
+    stream: u64,
+}
+
+impl Inode {
+    fn parse(id: u64, val: &[u8]) -> Result<Self> {
+        let mode = u16_at(val, 80)?;
+        let fields = val.get(92..).ok_or(Error::Corrupt("inode"))?;
+        Ok(Self {
+            id,
+            parent: u64_at(val, 0)?,
+            stream: u64_at(val, 8)?,
+            created: u64_at(val, 16)?,
+            modified: u64_at(val, 24)?,
+            changed: u64_at(val, 32)?,
+            accessed: u64_at(val, 40)?,
+            links: u32_at(val, 56)?,
+            flags: u32_at(val, 68)?,
+            uid: u32_at(val, 72)?,
+            gid: u32_at(val, 76)?,
+            mode,
+            kind: FileKind::from_bits(mode >> 12)?,
+            size: match find_field(fields, FIELD_STREAM)? {
+                Some(field) => u64_at(field, 0)?,
+                None => 0,
+            },
+            device: match find_field(fields, FIELD_DEVICE)? {
+                Some(field) => u32_at(field, 0)?,
+                None => 0,
+            },
+        })
+    }
+
+    pub fn is_compressed(&self) -> bool {
+        self.flags & FLAG_COMPRESSED != 0
+    }
+}
+
+fn find_field(fields: &[u8], want: u8) -> Result<Option<&[u8]>> {
+    if fields.is_empty() {
+        return Ok(None);
+    }
+    let count = usize::from(u16_at(fields, 0)?);
+    let mut at = 4 + count * 4;
+    for index in 0..count {
+        let [kind, _] = u16_at(fields, 4 + index * 4)?.to_le_bytes();
+        let size = usize::from(u16_at(fields, 6 + index * 4)?);
+        let data = fields.get(at..).and_then(|tail| tail.get(..size));
+        let data = data.ok_or(Error::Corrupt("extended field"))?;
+        if kind == want {
+            return Ok(Some(data));
+        }
+        at += size.next_multiple_of(8);
+    }
+    Ok(None)
+}
+
+#[derive(Debug, Clone)]
+pub struct DirEntry {
+    pub name: String,
+    pub inode: u64,
+    pub kind: FileKind,
+}
+
+struct Group<'c, D> {
+    cursor: Option<Cursor<'c, D>>,
+    key: RecordKey,
+}
+
+impl<'c, D: Device> Group<'c, D> {
+    fn open(volume: &Volume<'c, D>, id: u64, kind: u8) -> Result<Self> {
+        let key = RecordKey::first(id, kind);
+        Ok(Self {
+            cursor: volume.records()?.ceil(&key)?,
+            key,
+        })
+    }
+
+    fn next<T>(&mut self, parse: impl FnOnce(&[u8], &[u8]) -> Result<T>) -> Option<Result<T>> {
+        let mut cursor = self.cursor.take()?;
+        let step = || -> Result<Option<T>> {
+            let (raw, val) = cursor.record()?;
+            if !RecordKey::parse(raw)?.same_group(&self.key) {
+                return Ok(None);
+            }
+            let item = parse(raw.get(8..).unwrap_or_default(), val)?;
+            if cursor.advance::<RecordKey>()? {
+                self.cursor = Some(cursor);
+            }
+            Ok(Some(item))
+        };
+        step().transpose()
+    }
+}
+
+pub struct ReadDir<'c, D> {
+    group: Group<'c, D>,
+    hashed: bool,
+}
+
+impl<D: Device> Iterator for ReadDir<'_, D> {
+    type Item = Result<DirEntry>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let hashed = self.hashed;
+        self.group.next(|key, val| {
+            let (len, start) = if hashed {
+                ((u32_at(key, 0)? & 0x3ff) as usize, 4)
+            } else {
+                (usize::from(u16_at(key, 0)?), 2)
+            };
+            let name = key.get(start..).and_then(|tail| tail.get(..len));
+            let name = terminated(name.ok_or(Error::Corrupt("directory entry"))?)?;
+            if name.contains(&b'/') {
+                return Err(Error::Corrupt("directory entry"));
+            }
+            Ok(DirEntry {
+                name: owned_str(name)?,
+                inode: u64_at(val, 0)?,
+                kind: FileKind::from_bits(u16_at(val, 16)? & 0xf)?,
+            })
+        })
+    }
+}
+
+enum XattrData {
+    Embedded(Vec<u8>),
+    Stream { id: u64, size: u64 },
+}
+
+pub struct Xattrs<'c, D> {
+    group: Group<'c, D>,
+}
+
+fn xattr_name(key: &[u8]) -> Result<&[u8]> {
+    let len = usize::from(u16_at(key, 0)?);
+    let name = key.get(2..).and_then(|tail| tail.get(..len));
+    terminated(name.ok_or(Error::Corrupt("extended attribute"))?)
+}
+
+fn xattr_data(val: &[u8]) -> Result<XattrData> {
+    let flags = u16_at(val, 0)?;
+    let len = usize::from(u16_at(val, 2)?);
+    let data = val.get(4..).and_then(|tail| tail.get(..len));
+    let data = data.ok_or(Error::Corrupt("extended attribute"))?;
+    match flags & (XATTR_STREAM | XATTR_EMBEDDED) {
+        XATTR_EMBEDDED => {
+            let mut copy = zeroed(data.len())?;
+            copy.copy_from_slice(data);
+            Ok(XattrData::Embedded(copy))
+        }
+        XATTR_STREAM => Ok(XattrData::Stream {
+            id: u64_at(data, 0)?,
+            size: u64_at(data, 8)?,
+        }),
+        _ => Err(Error::Corrupt("extended attribute flags")),
+    }
+}
+
+impl<D: Device> Iterator for Xattrs<'_, D> {
+    type Item = Result<String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.group.next(|key, _| owned_str(xattr_name(key)?))
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SealedExtentKey {
+    id: u64,
+    offset: u64,
+}
+
+impl Key for SealedExtentKey {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        Ok(Self {
+            id: u64_at(raw, 0)?,
+            offset: u64_at(raw, 8)?,
+        })
+    }
+}
+
+struct Extent {
+    start: u64,
+    len: u64,
+    block: u64,
+}
+
+impl<'c, D: Device> Volume<'c, D> {
+    pub fn inode(&self, id: u64) -> Result<Inode> {
+        Group::open(self, id, RecordKey::INODE)?
+            .next(|_, val| Inode::parse(id, val))
+            .unwrap_or(Err(Error::NotFound))
+    }
+
+    pub fn read_dir(&self, id: u64) -> Result<ReadDir<'c, D>> {
+        Ok(ReadDir {
+            group: Group::open(self, id, RecordKey::DIR_ENTRY)?,
+            hashed: self.has_hashed_names(),
+        })
+    }
+
+    pub fn lookup(&self, directory: u64, name: &str) -> Result<DirEntry> {
+        self.read_dir(directory)?
+            .find(|entry| entry.as_ref().map_or(true, |entry| entry.name == name))
+            .unwrap_or(Err(Error::NotFound))
+    }
+
+    pub fn resolve(&self, path: &str) -> Result<Inode> {
+        let id = path
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .try_fold(ROOT_INODE, |dir, part| {
+                self.lookup(dir, part).map(|entry| entry.inode)
+            })?;
+        self.inode(id)
+    }
+
+    pub fn read(&self, inode: &Inode, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if inode.is_compressed() {
+            return Err(Error::Unsupported("compressed file"));
+        }
+        self.read_stream(inode.stream, inode.size, offset, buf)
+    }
+
+    pub fn xattrs(&self, id: u64) -> Result<Xattrs<'c, D>> {
+        Ok(Xattrs {
+            group: Group::open(self, id, RecordKey::XATTR)?,
+        })
+    }
+
+    pub fn xattr(&self, id: u64, name: &str) -> Result<Vec<u8>> {
+        let mut group = Group::open(self, id, RecordKey::XATTR)?;
+        while let Some(found) = group.next(|key, val| {
+            (xattr_name(key)? == name.as_bytes())
+                .then(|| xattr_data(val))
+                .transpose()
+        }) {
+            match found? {
+                None => {}
+                Some(XattrData::Embedded(data)) => return Ok(data),
+                Some(XattrData::Stream { id, size }) => {
+                    if size > MAX_XATTR {
+                        return Err(Error::Unsupported("extended attribute size"));
+                    }
+                    let mut data = zeroed(size as usize)?;
+                    self.read_stream(id, size, 0, &mut data)?;
+                    return Ok(data);
+                }
+            }
+        }
+        Err(Error::NotFound)
+    }
+
+    pub fn read_link(&self, id: u64) -> Result<String> {
+        owned_str(terminated(&self.xattr(id, SYMLINK_XATTR)?)?)
+    }
+
+    fn extent(&self, stream: u64, offset: u64) -> Result<Option<Extent>> {
+        let cursor = if self.is_sealed() {
+            let tree = Tree {
+                container: self.container,
+                root: self.extent_tree,
+                space: Space::Physical,
+            };
+            tree.floor(&SealedExtentKey { id: stream, offset })?
+        } else {
+            self.records()?.floor(&RecordKey {
+                id: stream,
+                kind: RecordKey::EXTENT,
+                offset,
+            })?
+        };
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+        let (key, val) = cursor.record()?;
+        let start = if self.is_sealed() {
+            let key = SealedExtentKey::parse(key)?;
+            (key.id == stream).then_some(key.offset)
+        } else {
+            let key = RecordKey::parse(key)?;
+            (key.id == stream && key.kind == RecordKey::EXTENT).then_some(key.offset)
+        };
+        let Some(start) = start else {
+            return Ok(None);
+        };
+        let len = u64_at(val, 0)? & (u64::MAX >> 8);
+        let size = u64::from(self.container.block_size());
+        if len == 0 || !len.is_multiple_of(size) || !start.is_multiple_of(size) {
+            return Err(Error::Corrupt("extent"));
+        }
+        Ok(Some(Extent {
+            start,
+            len,
+            block: u64_at(val, 8)?,
+        }))
+    }
+
+    fn read_stream(&self, stream: u64, size: u64, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let total = usize::try_from(size.saturating_sub(offset)).unwrap_or(usize::MAX);
+        let total = total.min(buf.len());
+        let mut rest = buf.get_mut(..total).unwrap_or_default();
+        let mut at = offset;
+        while !rest.is_empty() {
+            let extent = self
+                .extent(stream, at)?
+                .filter(|extent| at - extent.start < extent.len);
+            let run = match &extent {
+                Some(extent) => extent.len - (at - extent.start),
+                None => {
+                    let block = u64::from(self.container.block_size());
+                    block - at % block
+                }
+            };
+            let len = usize::try_from(run).unwrap_or(usize::MAX).min(rest.len());
+            let (part, tail) = rest.split_at_mut_checked(len).ok_or(Error::Read)?;
+            match extent {
+                Some(Extent { start, block, .. }) if block != 0 => {
+                    self.container.read_bytes(block, at - start, part)?;
+                }
+                _ => part.fill(0),
+            }
+            at += len as u64;
+            rest = tail;
+        }
+        Ok(total)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fields_are_found_after_padding() {
+        let fields = [
+            2, 0, 16, 0, 4, 2, 3, 0, 8, 0x20, 8, 0, b'a', b'b', 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0, 0,
+            0, 0,
+        ];
+        assert_eq!(find_field(&fields, 4), Ok(Some(&b"ab\0"[..])));
+        assert_eq!(
+            find_field(&fields, 8),
+            Ok(Some(&[5, 0, 0, 0, 0, 0, 0, 0][..]))
+        );
+        assert_eq!(find_field(&fields, 14), Ok(None));
+        assert!(find_field(&fields[..20], 8).is_err());
+        assert_eq!(find_field(&[], 8), Ok(None));
+    }
+}

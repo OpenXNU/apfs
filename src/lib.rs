@@ -1,0 +1,28 @@
+#![no_std]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::indexing_slicing,
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic
+    )
+)]
+
+extern crate alloc;
+
+mod block;
+mod container;
+mod error;
+mod file;
+mod omap;
+mod tree;
+mod volume;
+
+pub use block::{Device, ReadError};
+pub use container::Container;
+pub use error::{Error, Result};
+pub use file::{DirEntry, FileKind, Inode, ReadDir, Xattrs};
+pub use volume::{Snapshot, Snapshots, Volume};
+
+pub const ROOT_INODE: u64 = 2;

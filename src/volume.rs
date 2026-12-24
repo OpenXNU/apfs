@@ -1,0 +1,273 @@
+use alloc::string::String;
+
+use crate::block::{
+    ObjectType, array_at, is_physical, owned_str, terminated, u16_at, u32_at, u64_at,
+};
+use crate::tree::{Cursor, Key, Space, Tree};
+use crate::{Container, Device, Error, Result, omap};
+
+const MAGIC: [u8; 4] = *b"APSB";
+const UNENCRYPTED: u64 = 0x1;
+
+const CASE_INSENSITIVE: u64 = 0x01;
+const DATALESS_SNAPSHOTS: u64 = 0x02;
+const NORMALIZATION_INSENSITIVE: u64 = 0x08;
+const SEALED: u64 = 0x20;
+const KNOWN: u64 = CASE_INSENSITIVE | DATALESS_SNAPSHOTS | NORMALIZATION_INSENSITIVE | SEALED;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RecordKey {
+    pub id: u64,
+    pub kind: u8,
+    pub offset: u64,
+}
+
+impl RecordKey {
+    pub const SNAPSHOT: u8 = 1;
+    pub const INODE: u8 = 3;
+    pub const XATTR: u8 = 4;
+    pub const EXTENT: u8 = 8;
+    pub const DIR_ENTRY: u8 = 9;
+
+    pub fn first(id: u64, kind: u8) -> Self {
+        Self {
+            id,
+            kind,
+            offset: 0,
+        }
+    }
+
+    pub fn same_group(&self, other: &Self) -> bool {
+        (self.id, self.kind) == (other.id, other.kind)
+    }
+}
+
+impl Key for RecordKey {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        let head = u64_at(raw, 0)?;
+        let kind = (head >> 60) as u8;
+        let offset = if kind == Self::EXTENT {
+            u64_at(raw, 8)?
+        } else {
+            0
+        };
+        Ok(Self {
+            id: head & (u64::MAX >> 4),
+            kind,
+            offset,
+        })
+    }
+}
+
+pub struct Volume<'c, D> {
+    pub(crate) container: &'c Container<D>,
+    pub(crate) extent_tree: u64,
+    xid: u64,
+    omap_root: u64,
+    root_tree: u64,
+    root_physical: bool,
+    snapshot_tree: u64,
+    snapshot_physical: bool,
+    incompatible: u64,
+    flags: u64,
+    role: u16,
+    file_count: u64,
+    directory_count: u64,
+    snapshot_count: u64,
+    uuid: [u8; 16],
+    group: [u8; 16],
+    name: String,
+}
+
+impl<'c, D: Device> Volume<'c, D> {
+    pub(crate) fn load(
+        container: &'c Container<D>,
+        block: u64,
+        xid: u64,
+        omap_root: Option<u64>,
+    ) -> Result<Self> {
+        let sb = container.read_object(block, ObjectType::Volume)?;
+        if array_at(&sb, 32)? != MAGIC {
+            return Err(Error::Corrupt("volume magic"));
+        }
+        let name: [u8; 256] = array_at(&sb, 704)?;
+        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+        Ok(Self {
+            container,
+            xid,
+            omap_root: match omap_root {
+                Some(root) => root,
+                None => omap::root(container, u64_at(&sb, 128)?)?,
+            },
+            incompatible: u64_at(&sb, 56)?,
+            root_physical: is_physical(u32_at(&sb, 116)?),
+            snapshot_physical: is_physical(u32_at(&sb, 124)?),
+            root_tree: u64_at(&sb, 136)?,
+            snapshot_tree: u64_at(&sb, 152)?,
+            file_count: u64_at(&sb, 184)?,
+            directory_count: u64_at(&sb, 192)?,
+            snapshot_count: u64_at(&sb, 216)?,
+            uuid: array_at(&sb, 240)?,
+            flags: u64_at(&sb, 264)?,
+            name: owned_str(name)?,
+            role: u16_at(&sb, 964)?,
+            group: array_at(&sb, 1008)?,
+            extent_tree: u64_at(&sb, 1032)?,
+        })
+    }
+
+    fn tree(&self, root: u64, physical: bool) -> Tree<'c, D> {
+        let space = if physical {
+            Space::Physical
+        } else {
+            Space::Virtual {
+                omap_root: self.omap_root,
+                xid: self.xid,
+            }
+        };
+        Tree {
+            container: self.container,
+            root,
+            space,
+        }
+    }
+
+    pub(crate) fn records(&self) -> Result<Tree<'c, D>> {
+        self.check_supported()?;
+        Ok(self.tree(self.root_tree, self.root_physical))
+    }
+
+    pub fn snapshots(&self) -> Result<Snapshots<'c, D>> {
+        let cursor = if self.snapshot_tree == 0 {
+            None
+        } else {
+            self.tree(self.snapshot_tree, self.snapshot_physical)
+                .ceil(&RecordKey::first(0, 0))?
+        };
+        Ok(Snapshots { cursor })
+    }
+
+    pub fn open_snapshot(&self, name: &str) -> Result<Self> {
+        for snapshot in self.snapshots()? {
+            let snapshot = snapshot?;
+            if snapshot.name == name {
+                let Snapshot {
+                    superblock,
+                    transaction,
+                    ..
+                } = snapshot;
+                return Self::load(
+                    self.container,
+                    superblock,
+                    transaction,
+                    Some(self.omap_root),
+                );
+            }
+        }
+        Err(Error::NotFound)
+    }
+}
+
+impl<D> Volume<'_, D> {
+    pub fn check_supported(&self) -> Result<()> {
+        if self.incompatible & !KNOWN != 0 {
+            return Err(Error::Unsupported("volume features"));
+        }
+        if self.flags & UNENCRYPTED == 0 {
+            return Err(Error::Unsupported("encrypted volume"));
+        }
+        if self.is_sealed() && self.extent_tree == 0 {
+            return Err(Error::Corrupt("sealed volume without extents"));
+        }
+        Ok(())
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.incompatible & SEALED != 0
+    }
+
+    pub(crate) fn has_hashed_names(&self) -> bool {
+        self.incompatible & (CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE) != 0
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn role(&self) -> u16 {
+        self.role
+    }
+
+    pub fn uuid(&self) -> &[u8; 16] {
+        &self.uuid
+    }
+
+    pub fn group(&self) -> &[u8; 16] {
+        &self.group
+    }
+
+    pub fn file_count(&self) -> u64 {
+        self.file_count
+    }
+
+    pub fn directory_count(&self) -> u64 {
+        self.directory_count
+    }
+
+    pub fn snapshot_count(&self) -> u64 {
+        self.snapshot_count
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub name: String,
+    pub transaction: u64,
+    pub created: u64,
+    superblock: u64,
+}
+
+pub struct Snapshots<'c, D> {
+    cursor: Option<Cursor<'c, D>>,
+}
+
+fn next_snapshot<D: Device>(cursor: &Cursor<'_, D>) -> Result<Option<Snapshot>> {
+    let (key, val) = cursor.record()?;
+    let key = RecordKey::parse(key)?;
+    if key.kind != RecordKey::SNAPSHOT {
+        return Ok(None);
+    }
+    let len = usize::from(u16_at(val, 48)?);
+    let name = val
+        .get(50..)
+        .and_then(|tail| tail.get(..len))
+        .ok_or(Error::Corrupt("snapshot"))?;
+    Ok(Some(Snapshot {
+        name: owned_str(terminated(name)?)?,
+        transaction: key.id,
+        created: u64_at(val, 16)?,
+        superblock: u64_at(val, 8)?,
+    }))
+}
+
+impl<D: Device> Iterator for Snapshots<'_, D> {
+    type Item = Result<Snapshot>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let mut cursor = self.cursor.take()?;
+            let found = match next_snapshot(&cursor) {
+                Ok(found) => found,
+                Err(err) => return Some(Err(err)),
+            };
+            match cursor.advance::<RecordKey>() {
+                Ok(true) => self.cursor = Some(cursor),
+                Ok(false) => {}
+                Err(err) => return Some(Err(err)),
+            }
+            if let Some(snapshot) = found {
+                return Some(Ok(snapshot));
+            }
+        }
+    }
+}
