@@ -186,6 +186,10 @@ impl<D> Volume<'_, D> {
         self.incompatible & SEALED != 0
     }
 
+    pub fn is_case_insensitive(&self) -> bool {
+        self.incompatible & CASE_INSENSITIVE != 0
+    }
+
     pub(crate) fn has_hashed_names(&self) -> bool {
         self.incompatible & (CASE_INSENSITIVE | NORMALIZATION_INSENSITIVE) != 0
     }

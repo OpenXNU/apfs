@@ -158,6 +158,13 @@ fn read_all<D: Device>(volume: &Volume<D>, id: u64) -> Result<Vec<u8>> {
 fn list<D: Device>(volume: &Volume<D>, id: u64, base: &str, out: &mut Listing) -> Result<()> {
     for entry in volume.read_dir(id)? {
         let entry = entry?;
+        let found = volume.lookup(id, &entry.name).map(|found| found.inode);
+        assert_eq!(found, Ok(entry.inode), "{}", entry.name);
+        if volume.is_case_insensitive() {
+            let upper = entry.name.to_ascii_uppercase();
+            let found = volume.lookup(id, &upper).map(|found| found.inode);
+            assert_eq!(found, Ok(entry.inode), "{upper}");
+        }
         let path = format!("{base}/{}", entry.name);
         let item = match entry.kind {
             FileKind::Directory => {

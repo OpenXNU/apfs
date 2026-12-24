@@ -155,6 +155,68 @@ impl<'c, D: Device> Group<'c, D> {
     }
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct NameKey {
+    id: u64,
+    kind: u8,
+    hash: u32,
+}
+
+impl Key for NameKey {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        let RecordKey { id, kind, .. } = RecordKey::parse(raw)?;
+        let hash = if kind == RecordKey::DIR_ENTRY {
+            u32_at(raw, 8)?
+        } else {
+            0
+        };
+        Ok(Self { id, kind, hash })
+    }
+}
+
+fn name_hash(name: &str, fold: bool) -> u32 {
+    let hash = name.bytes().fold(u32::MAX, |crc, byte| {
+        let byte = if fold {
+            byte.to_ascii_lowercase()
+        } else {
+            byte
+        };
+        [byte, 0, 0, 0].iter().fold(crc, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0x82f6_3b78 & (crc & 1).wrapping_neg())
+            })
+        })
+    });
+    (hash << 10) | (name.len() as u32 + 1)
+}
+
+fn same_name(left: &str, right: &str, fold: bool) -> bool {
+    left == right
+        || fold
+            && left
+                .chars()
+                .flat_map(char::to_lowercase)
+                .eq(right.chars().flat_map(char::to_lowercase))
+}
+
+fn dir_entry(key: &[u8], val: &[u8], hashed: bool) -> Result<DirEntry> {
+    let (len, start) = if hashed {
+        ((u32_at(key, 0)? & 0x3ff) as usize, 4)
+    } else {
+        (usize::from(u16_at(key, 0)?), 2)
+    };
+    let name = key.get(start..).and_then(|tail| tail.get(..len));
+    let name = terminated(name.ok_or(Error::Corrupt("directory entry"))?)?;
+    if name.contains(&b'/') {
+        return Err(Error::Corrupt("directory entry"));
+    }
+    Ok(DirEntry {
+        name: owned_str(name)?,
+        inode: u64_at(val, 0)?,
+        kind: FileKind::from_bits(u16_at(val, 16)? & 0xf)?,
+    })
+}
+
 pub struct ReadDir<'c, D> {
     group: Group<'c, D>,
     hashed: bool,
@@ -165,23 +227,7 @@ impl<D: Device> Iterator for ReadDir<'_, D> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let hashed = self.hashed;
-        self.group.next(|key, val| {
-            let (len, start) = if hashed {
-                ((u32_at(key, 0)? & 0x3ff) as usize, 4)
-            } else {
-                (usize::from(u16_at(key, 0)?), 2)
-            };
-            let name = key.get(start..).and_then(|tail| tail.get(..len));
-            let name = terminated(name.ok_or(Error::Corrupt("directory entry"))?)?;
-            if name.contains(&b'/') {
-                return Err(Error::Corrupt("directory entry"));
-            }
-            Ok(DirEntry {
-                name: owned_str(name)?,
-                inode: u64_at(val, 0)?,
-                kind: FileKind::from_bits(u16_at(val, 16)? & 0xf)?,
-            })
-        })
+        self.group.next(|key, val| dir_entry(key, val, hashed))
     }
 }
 
@@ -269,9 +315,39 @@ impl<'c, D: Device> Volume<'c, D> {
     }
 
     pub fn lookup(&self, directory: u64, name: &str) -> Result<DirEntry> {
+        let fold = self.is_case_insensitive();
+        if self.has_hashed_names() && name.is_ascii() {
+            return self.lookup_hashed(directory, name, fold);
+        }
         self.read_dir(directory)?
-            .find(|entry| entry.as_ref().map_or(true, |entry| entry.name == name))
+            .find(|entry| {
+                entry
+                    .as_ref()
+                    .map_or(true, |entry| same_name(&entry.name, name, fold))
+            })
             .unwrap_or(Err(Error::NotFound))
+    }
+
+    fn lookup_hashed(&self, directory: u64, name: &str, fold: bool) -> Result<DirEntry> {
+        let target = NameKey {
+            id: directory,
+            kind: RecordKey::DIR_ENTRY,
+            hash: name_hash(name, fold),
+        };
+        let mut cursor = self.records()?.ceil(&target)?.ok_or(Error::NotFound)?;
+        loop {
+            let (raw, val) = cursor.record()?;
+            if NameKey::parse(raw)? != target {
+                return Err(Error::NotFound);
+            }
+            let entry = dir_entry(raw.get(8..).unwrap_or_default(), val, true)?;
+            if same_name(&entry.name, name, fold) {
+                return Ok(entry);
+            }
+            if !cursor.advance::<NameKey>()? {
+                return Err(Error::NotFound);
+            }
+        }
     }
 
     pub fn resolve(&self, path: &str) -> Result<Inode> {
@@ -410,6 +486,15 @@ impl<'c, D: Device> Volume<'c, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_fold_only_when_asked() {
+        assert_eq!(name_hash("System", true), name_hash("sYSTEM", true));
+        assert_ne!(name_hash("System", false), name_hash("sYSTEM", false));
+        assert_eq!(name_hash("System", true) & 0x3ff, 7);
+        assert!(same_name("\u{c9}t\u{e9}", "\u{e9}T\u{c9}", true));
+        assert!(!same_name("a", "A", false));
+    }
 
     #[test]
     fn fields_are_found_after_padding() {
