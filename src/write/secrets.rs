@@ -34,16 +34,18 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Whether a secret opens the volume. Nothing is unlocked.
+    /// Whose secret it is. Nothing is unlocked.
     pub fn check_secret(
         &self,
         volume: usize,
         user: Option<&[u8; 16]>,
         secret: &[u8],
-    ) -> Result<()> {
+    ) -> Result<[u8; 16]> {
         let view = self.volume(volume)?;
         view.check_features()?;
-        self.volume_bag(volume)?.open(user, secret).map(|_| ())
+        self.volume_bag(volume)?
+            .open(user, secret)
+            .map(|(user, _)| user)
     }
 
     /// The users that can open the volume.
@@ -65,20 +67,23 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<()> {
         check_secret(new.secret)?;
         self.edit_bag(volume, now, |bag| {
-            let key = bag.open(None, known)?.long()?;
+            let key = bag.open(None, known)?.1.long()?;
             bag.set_user(new.user, new.secret, &key, new.random)
         })
     }
 
+    /// Without a known secret the caller has to decide who may do this.
     pub fn remove_secret(
         &mut self,
         volume: usize,
-        known: &[u8],
+        known: Option<&[u8]>,
         user: &[u8; 16],
         now: u64,
     ) -> Result<()> {
         self.edit_bag(volume, now, |bag| {
-            bag.open(None, known)?;
+            if let Some(known) = known {
+                bag.open(None, known)?;
+            }
             bag.remove_user(user)
         })
     }

@@ -240,8 +240,8 @@ impl Keybag {
         Ok(())
     }
 
-    /// The key that a secret opens, for one user or for any.
-    pub fn open(&self, user: Option<&[u8; 16]>, secret: &[u8]) -> Result<Unwrapped> {
+    /// The key that a secret opens, for one user or for any, and whose secret it is.
+    pub fn open(&self, user: Option<&[u8; 16]>, secret: &[u8]) -> Result<([u8; 16], Unwrapped)> {
         let mut skipped = None;
         for entry in &self.entries {
             if entry.kind != UNLOCK_RECORDS || user.is_some_and(|user| *user != entry.user) {
@@ -249,7 +249,7 @@ impl Keybag {
             }
             let found = WrappedKey::parse(&entry.data).and_then(|key| key.unwrap_secret(secret));
             match found {
-                Ok(Some(key)) => return Ok(key),
+                Ok(Some(key)) => return Ok((entry.user, key)),
                 Ok(None) => {}
                 Err(error) => skipped = Some(error),
             }
@@ -432,7 +432,7 @@ pub(crate) fn unlock<D: Device>(
     let bag = Keybag::load(container, container.keybag, container.uuid(), CONTAINER_BAG)?;
     let wrapped = WrappedKey::parse(bag.find(VOLUME_KEY, volume).ok_or(NO_KEY)?)?;
     let users = Keybag::load(container, bag.volume_bag(volume)?, volume, VOLUME_BAG)?;
-    let key = users.open(user, secret)?;
+    let (_, key) = users.open(user, secret)?;
     match wrapped.unwrap(key.bytes())?.ok_or(BAD)? {
         Unwrapped::Long(key) => cipher(&key),
         Unwrapped::Short(key) => {

@@ -109,7 +109,20 @@ int apfs_volume_info(const struct apfs_fs *fs, const struct apfs_target *target,
 /* 0, or why the volume cannot be used. ENEEDAUTH means that it needs a password. */
 int apfs_volume_check(const struct apfs_fs *fs, const struct apfs_target *target);
 int apfs_unlock(struct apfs_fs *fs, uint32_t index, const void *secret, size_t len);
-int apfs_create_volume(struct apfs_fs *fs, struct apfs_info *info, uint64_t now);
+/* With a secret the volume is encrypted, and its own number stands for the first user. */
+int apfs_create_volume(struct apfs_fs *fs, struct apfs_info *info, const void *secret, size_t len, uint64_t now);
+
+/* Users are numbers of 16 bytes. */
+int apfs_check_secret(const struct apfs_fs *fs, uint32_t index, const uint8_t *user, const void *secret, size_t len,
+    uint8_t *found);
+int apfs_set_secret(struct apfs_fs *fs, uint32_t index, const void *known, size_t known_len, const uint8_t *user,
+    const void *secret, size_t len, uint64_t now);
+int apfs_remove_secret(struct apfs_fs *fs, uint32_t index, const uint8_t *user, uint64_t now);
+int apfs_secret_users(const struct apfs_fs *fs, uint32_t index, apfs_name_fn *callback, void *context);
+int apfs_secret_hint(const struct apfs_fs *fs, uint32_t index, const uint8_t *user, apfs_name_fn *callback,
+    void *context);
+int apfs_set_secret_hint(struct apfs_fs *fs, uint32_t index, const uint8_t *user, const char *hint, size_t len,
+    uint64_t now);
 
 int apfs_inode_open(const struct apfs_fs *fs, const struct apfs_target *target, uint64_t id,
     struct apfs_attributes *attributes, struct apfs_inode **out);

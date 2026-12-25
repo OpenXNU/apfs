@@ -9,8 +9,8 @@ use core::ffi::{c_char, c_int, c_void};
 use core::{ptr, slice, str};
 
 use apfs::{
-    Device, DeviceMut, Error, Filesystem, Inode, NewFile, NewVolume, Overlay, ReadError, Volume,
-    WriteError,
+    Device, DeviceMut, Error, Filesystem, Inode, NewFile, NewSecret, NewVolume, Overlay, ReadError,
+    Volume, WriteError,
 };
 
 const EPERM: c_int = 1;
@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn apfs_alloc(size: usize) -> *mut c_void;
     fn apfs_free(data: *mut c_void, size: usize);
     fn apfs_panic() -> !;
+    fn read_random(data: *mut u8, len: u32);
 }
 
 struct KernelAllocator;
@@ -343,9 +344,138 @@ pub unsafe extern "C" fn apfs_unlock(
     status(fs.unlock(index as usize, None, secret).map_err(errno))
 }
 
-/// Adds a volume with the name, role, numbers and case rule in `info`, and sets its index.
+fn random(buf: &mut [u8]) {
+    unsafe { read_random(buf.as_mut_ptr(), buf.len() as u32) };
+}
+
+/// # Safety
+/// `user` must be null or readable for 16 bytes, `secret` readable for `len` bytes and `found` writable for 16.
 #[unsafe(no_mangle)]
-pub extern "C" fn apfs_create_volume(fs: &mut Fs, info: &mut Info, now: u64) -> c_int {
+pub unsafe extern "C" fn apfs_check_secret(
+    fs: &Fs,
+    index: u32,
+    user: Option<&[u8; 16]>,
+    secret: *const u8,
+    len: usize,
+    found: *mut [u8; 16],
+) -> c_int {
+    let secret = unsafe { slice::from_raw_parts(secret, len) };
+    let user = fs.check_secret(index as usize, user, secret);
+    status(user.map(|user| unsafe { *found = user }).map_err(errno))
+}
+
+/// # Safety
+/// `known` must be readable for `known_len` bytes and `secret` for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_set_secret(
+    fs: &mut Fs,
+    index: u32,
+    known: *const u8,
+    known_len: usize,
+    user: &[u8; 16],
+    secret: *const u8,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let known = unsafe { slice::from_raw_parts(known, known_len) };
+    let new = NewSecret {
+        secret: unsafe { slice::from_raw_parts(secret, len) },
+        user: *user,
+        random,
+    };
+    status(
+        fs.set_secret(index as usize, known, &new, now)
+            .map_err(errno),
+    )
+}
+
+/// The caller decides who may do this.
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_remove_secret(fs: &mut Fs, index: u32, user: &[u8; 16], now: u64) -> c_int {
+    status(
+        fs.remove_secret(index as usize, None, user, now)
+            .map_err(errno),
+    )
+}
+
+/// Calls back with the 16 bytes of every user that can open the volume.
+///
+/// # Safety
+/// `context` has to be what the callback expects.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_secret_users(
+    fs: &Fs,
+    index: u32,
+    callback: NameCallback,
+    context: *mut c_void,
+) -> c_int {
+    let users = fs.secret_users(index as usize).map_err(errno);
+    status(users.map(|users| {
+        for user in users {
+            unsafe { callback(context, user.as_ptr(), user.len()) };
+        }
+    }))
+}
+
+/// # Safety
+/// `context` has to be what the callback expects.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_secret_hint(
+    fs: &Fs,
+    index: u32,
+    user: &[u8; 16],
+    callback: NameCallback,
+    context: *mut c_void,
+) -> c_int {
+    let hint = fs.secret_hint(index as usize, user).map_err(errno);
+    status(hint.and_then(|hint| {
+        let hint = hint.ok_or(ENOENT)?;
+        unsafe { callback(context, hint.as_ptr(), hint.len()) };
+        Ok(())
+    }))
+}
+
+/// # Safety
+/// `hint` must be readable for `len` bytes. An empty hint removes the old one.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_set_secret_hint(
+    fs: &mut Fs,
+    index: u32,
+    user: &[u8; 16],
+    hint: *const u8,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let hint = if len == 0 {
+        Ok("")
+    } else {
+        str::from_utf8(unsafe { slice::from_raw_parts(hint, len) })
+    };
+    status(hint.map_err(|_| EILSEQ).and_then(|hint| {
+        let hint = (!hint.is_empty()).then_some(hint);
+        fs.set_secret_hint(index as usize, user, hint, now)
+            .map_err(errno)
+    }))
+}
+
+/// Adds a volume with the name, role, numbers and case rule in `info`, and sets its index.
+/// With a secret the volume is encrypted, and its own number stands for the first user.
+///
+/// # Safety
+/// `secret` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_create_volume(
+    fs: &mut Fs,
+    info: &mut Info,
+    secret: *const u8,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let secret = (len != 0).then(|| NewSecret {
+        secret: unsafe { slice::from_raw_parts(secret, len) },
+        user: info.uuid,
+        random,
+    });
     let len = info.name.iter().position(|byte| *byte == 0).unwrap_or(0);
     let made = match str::from_utf8(info.name.get(..len).unwrap_or_default()) {
         Ok(name) => {
@@ -355,7 +485,7 @@ pub extern "C" fn apfs_create_volume(fs: &mut Fs, info: &mut Info, now: u64) -> 
                 uuid: info.uuid,
                 group: info.group,
                 case_sensitive: !info.case_insensitive,
-                secret: None,
+                secret,
             };
             fs.create_volume(&new, now).map_err(errno)
         }

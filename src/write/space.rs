@@ -2,7 +2,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::Overlay;
-use super::node::{Change, Layout, Record, put_info};
+use super::node::{Change, Layout, Record, new_info, put_info};
 use crate::block::{
     EPHEMERAL, ObjectType, PHYSICAL, checksum_valid, finish, put_u16, put_u32, put_u64, u16_at,
     u32_at, u64_at, zeroed,
@@ -17,6 +17,8 @@ const KEPT_CHECKPOINTS: u64 = 4;
 const GOOD_RUN: u64 = 64;
 const MAPPING_SIZE: usize = 40;
 const LAST_MAP: u32 = 1;
+/// Sequential inserts, empty leaves are allowed, and children are ephemeral.
+const QUEUE_FLAGS: u32 = 0xe;
 
 pub(super) type Run = (u64, u64);
 
@@ -192,6 +194,7 @@ fn read_checkpoint<D: Device>(container: &Container<D>, nx: &[u8]) -> Result<Vec
     Ok(objects)
 }
 
+/// A container that was never written after its creation has no trees for its queues yet.
 fn read_queue(objects: &mut Vec<Object>, raw: &[u8], at: usize) -> Result<Queue> {
     let root = u64_at(raw, at + 8)?;
     let mut queue = Queue {
@@ -199,7 +202,11 @@ fn read_queue(objects: &mut Vec<Object>, raw: &[u8], at: usize) -> Result<Queue>
         ..Queue::default()
     };
     if root == 0 {
-        return Err(Error::Unsupported("container without free queues"));
+        if u64_at(raw, at)? != 0 {
+            return Err(Error::Corrupt("free queue count"));
+        }
+        queue.info = new_info(u32_at(raw, 32)? as usize, QUEUE_FLAGS, 16, 8)?;
+        return Ok(queue);
     }
     let mut take = |oid: u64| -> Result<Vec<u8>> {
         let index = objects.iter().position(|object| object.oid == oid);
@@ -691,6 +698,7 @@ impl Space {
     fn put_queue(&mut self, at: usize, pool: bool) -> Result<()> {
         let queue = if pool { &self.pool_queue } else { &self.queue };
         put_u64(&mut self.raw, at, queue.total)?;
+        put_u64(&mut self.raw, at + 8, queue.root)?;
         put_u64(&mut self.raw, at + 16, queue.oldest().unwrap_or(0))
     }
 
@@ -715,12 +723,18 @@ impl Space {
             self.write_pool(container, xid)?;
         }
         put_u64(&mut self.raw, 72, self.free)?;
+        let mut next_oid = u64_at(nx, 88)?;
+        for queue in [&mut self.pool_queue, &mut self.queue] {
+            if queue.root == 0 {
+                queue.root = next_oid;
+                next_oid += 1;
+            }
+        }
         self.put_queue(POOL_QUEUE, true)?;
         self.put_queue(MAIN_QUEUE, false)?;
         self.fresh.clear();
 
         let block = self.block_size as usize;
-        let mut next_oid = u64_at(nx, 88)?;
         let mut objects = Vec::new();
         objects.push(Object {
             kind: EPHEMERAL | ObjectType::Space as u32,

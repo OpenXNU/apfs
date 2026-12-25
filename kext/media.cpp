@@ -27,6 +27,57 @@ enum {
 	SELECT_CREATE = 0,
 	SELECT_SPACE = 8,
 	SELECT_ROLE = 9,
+	SELECT_USER_RECORD = 13,
+	SELECT_USERS = 14,
+	SELECT_CHECK_SECRET = 15,
+	SELECT_ADD_USER = 16,
+	SELECT_REMOVE_USER = 17,
+	SELECT_CRYPTO = 18,
+	SELECT_KEY_STATE = 19,
+	SELECT_USER_STATE = 32,
+	SELECT_USERS_SIZE = 55,
+};
+
+#define CRYPTO_PROGRESS 4
+#define RECORD_SECRET 3
+#define RECORD_HINT 4
+#define MAX_SECRET 1024
+#define MAX_RECORD 0x200
+
+struct user_request {
+	uint32_t index;
+	uint8_t user[16];
+	uint16_t kind;
+	uint16_t reserved;
+};
+
+struct secret_request {
+	uint32_t index;
+	uint8_t only_check;
+	uint8_t user[16];
+	uint8_t reserved[3];
+	uint64_t secret;
+	uint64_t len;
+	uint64_t options;
+};
+
+struct record_request {
+	uint32_t index;
+	uint32_t kind;
+	uint8_t user[16];
+	uint64_t secret;
+	uint64_t len;
+	uint32_t count;
+	uint32_t reserved;
+	uint64_t users;
+	uint64_t records;
+	uint64_t options;
+};
+
+struct collected {
+	char *data;
+	size_t size;
+	size_t used;
 };
 
 struct cached_block {
@@ -43,9 +94,12 @@ struct media_device {
 
 struct create_request {
 	uint8_t uuid[16];
-	uint8_t unknown[38];
+	uint8_t unknown[36];
+	uint16_t flags;
 	uint16_t role;
 	char name[256];
+	char secret[128];
+	uint64_t secret_len;
 };
 
 class org_openxnu_apfs : public IOService
@@ -112,6 +166,9 @@ public:
 	int role(uint32_t index, uint16_t *role);
 	int find(uint16_t role, const uint8_t *group, uint32_t *index, uint32_t *dev, char *name, size_t size);
 	OSDictionary *copy_space();
+	IOReturn manage_users(uint32_t selector, IOExternalMethodArguments *args);
+	IOReturn check_secret(const struct secret_request *request, uint8_t *user);
+	IOReturn set_record(const struct record_request *request);
 };
 
 class AppleAPFSUserClient : public IOUserClient
@@ -365,6 +422,7 @@ AppleAPFSContainer::publish(uint32_t index)
 
 	IOLockLock(lock);
 	int error = apfs_volume_info(shared.fs, &target, &info);
+	bool locked = error == 0 && apfs_volume_check(shared.fs, &target) == ENEEDAUTH;
 	IOLockUnlock(lock);
 	AppleAPFSVolume *volume = error == 0 ? new AppleAPFSVolume : NULL;
 	if (volume == NULL) {
@@ -391,6 +449,7 @@ AppleAPFSContainer::publish(uint32_t index)
 	volume->setProperty("Sealed", info.sealed ? "Yes" : "No");
 	volume->setProperty("CaseSensitive", !info.case_insensitive);
 	volume->setProperty("Encrypted", info.encrypted);
+	volume->setProperty("Locked", locked);
 	if (info.role == ROLE_SYSTEM) {
 		volume->setProperty("VolBootable", true);
 	}
@@ -625,6 +684,53 @@ AppleAPFSContainer::find(uint16_t role, const uint8_t *group, uint32_t *index, u
 	return error;
 }
 
+/* Programs hand over the number of a credential context rather than the password itself. */
+static void
+resolve_secret(char *secret, uint64_t *len)
+{
+	uint8_t id[16];
+	size_t size = MAX_SECRET;
+	OSDictionary *match = *len == sizeof(id) ? IOService::serviceMatching("AppleCredentialManager") : NULL;
+	IOService *manager = match != NULL ? IOService::copyMatchingService(match) : NULL;
+	OSSafeReleaseNULL(match);
+	if (manager == NULL) {
+		return;
+	}
+	memcpy(id, secret, sizeof(id));
+	if (manager->callPlatformFunction("org_openxnu_passphrase", false, id, secret, &size, NULL) == kIOReturnSuccess) {
+		*len = size;
+	}
+	manager->release();
+}
+
+/* Copies from the calling program. */
+static int
+copy_secret(uint64_t from, uint64_t *len, char **out)
+{
+	*out = NULL;
+	if (*len == 0 || *len > MAX_SECRET) {
+		return EINVAL;
+	}
+	*out = (char *)IOMallocData(MAX_SECRET);
+	if (*out == NULL) {
+		return ENOMEM;
+	}
+	int error = copyin((user_addr_t)from, *out, (size_t)*len);
+	if (error == 0) {
+		resolve_secret(*out, len);
+	}
+	return error;
+}
+
+static void
+free_secret(char *secret)
+{
+	if (secret != NULL) {
+		memset_s(secret, MAX_SECRET, 0, MAX_SECRET);
+		IOFreeData(secret, MAX_SECRET);
+	}
+}
+
 int
 AppleAPFSContainer::create(const struct create_request *request, uint32_t *index)
 {
@@ -638,12 +744,21 @@ AppleAPFSContainer::create(const struct create_request *request, uint32_t *index
 	if (memcmp(info.uuid, none, sizeof(none)) == 0) {
 		uuid_generate_random(info.uuid);
 	}
+	char *secret = (char *)IOMallocData(MAX_SECRET);
+	uint64_t len = request->secret_len;
+	if (secret == NULL || len > sizeof(request->secret)) {
+		free_secret(secret);
+		return secret == NULL ? ENOMEM : EINVAL;
+	}
+	memcpy(secret, request->secret, (size_t)len);
+	resolve_secret(secret, &len);
 	IOLockLock(lock);
-	int error = shared.fs == NULL ? ENXIO : apfs_create_volume(shared.fs, &info, apfs_now());
+	int error = shared.fs == NULL ? ENXIO : apfs_create_volume(shared.fs, &info, secret, (size_t)len, apfs_now());
 	if (error == 0) {
 		error = apfs_commit(shared.fs, false);
 	}
 	IOLockUnlock(lock);
+	free_secret(secret);
 	if (error == 0 && !publish(info.index)) {
 		error = EIO;
 	}
@@ -717,6 +832,208 @@ AppleAPFSContainer::copy_space()
 	return report;
 }
 
+static IOReturn
+to_return(int error)
+{
+	switch (error) {
+	case 0:
+		return kIOReturnSuccess;
+	case ENOENT:
+		return kIOReturnNotFound;
+	case EAUTH:
+	case EPERM:
+		return kIOReturnNotPermitted;
+	case EROFS:
+		return kIOReturnNotWritable;
+	case ENOTSUP:
+		return kIOReturnUnsupported;
+	case ENOSPC:
+		return kIOReturnNoSpace;
+	default:
+		return kIOReturnError;
+	}
+}
+
+static bool
+collect(void *context, const char *data, size_t len)
+{
+	struct collected *all = (struct collected *)context;
+	if (len > all->size - all->used) {
+		return false;
+	}
+	memcpy(all->data + all->used, data, len);
+	all->used += len;
+	return true;
+}
+
+IOReturn
+AppleAPFSContainer::check_secret(const struct secret_request *request, uint8_t *user)
+{
+	static const uint8_t any[16] = {};
+	const uint8_t *wanted = memcmp(request->user, any, sizeof(any)) != 0 ? request->user : NULL;
+	uint64_t len = request->len;
+	char *secret;
+	int error = copy_secret(request->secret, &len, &secret);
+	if (error == 0) {
+		IOLockLock(lock);
+		error = apfs_check_secret(shared.fs, request->index, wanted, secret, (size_t)len, user);
+		if (error == 0 && !request->only_check) {
+			error = apfs_unlock(shared.fs, request->index, secret, (size_t)len);
+			AppleAPFSVolume *found = volume(request->index);
+			if (error == 0 && found != NULL) {
+				found->setProperty("Locked", false);
+			}
+		}
+		IOLockUnlock(lock);
+	}
+	free_secret(secret);
+	return to_return(error);
+}
+
+IOReturn
+AppleAPFSContainer::set_record(const struct record_request *request)
+{
+	struct { uint64_t data, len; } record;
+	uint64_t len = request->len;
+	uint8_t user[16], known_user[16];
+	char *known = NULL, *secret = NULL;
+	int error = 0;
+
+	if (request->kind == RECORD_HINT) {
+		if (len != 0) {
+			error = copy_secret(request->secret, &len, &secret);
+		}
+		if (error == 0) {
+			IOLockLock(lock);
+			error = shared.fs == NULL ? ENXIO : apfs_set_secret_hint(shared.fs, request->index, request->user,
+			    secret, (size_t)len, apfs_now());
+			IOLockUnlock(lock);
+		}
+		free_secret(secret);
+		return to_return(error);
+	}
+	if (request->kind != RECORD_SECRET || request->count != 1) {
+		IOLog("apfs: unsupported unlock record %u, %u users\n", request->kind, request->count);
+		return kIOReturnUnsupported;
+	}
+	error = copyin((user_addr_t)request->users, user, sizeof(user));
+	if (error == 0) {
+		uint64_t place;
+		error = copyin((user_addr_t)request->records, &place, sizeof(place));
+		if (error == 0) {
+			error = copyin((user_addr_t)place, &record, sizeof(record));
+		}
+	}
+	if (error == 0) {
+		error = copy_secret(request->secret, &len, &known);
+	}
+	if (error == 0) {
+		error = copy_secret(record.data, &record.len, &secret);
+	}
+	if (error == 0) {
+		IOLockLock(lock);
+		error = shared.fs == NULL ? ENXIO :
+		    apfs_check_secret(shared.fs, request->index, request->user, known, (size_t)len, known_user);
+		if (error == 0) {
+			error = apfs_set_secret(shared.fs, request->index, known, (size_t)len, user, secret,
+			    (size_t)record.len, apfs_now());
+		}
+		if (error == 0) {
+			error = apfs_commit(shared.fs, false);
+		}
+		IOLockUnlock(lock);
+	}
+	free_secret(known);
+	free_secret(secret);
+	if (error) {
+		IOLog("apfs: changing a password: error %d\n", error);
+	}
+	return to_return(error);
+}
+
+template <typename T>
+static bool
+read_request(const IOExternalMethodArguments *args, T *request)
+{
+	if (args->structureInput == NULL || args->structureInputSize < sizeof(*request)) {
+		return false;
+	}
+	memcpy(request, args->structureInput, sizeof(*request));
+	return true;
+}
+
+static IOReturn
+reply(IOExternalMethodArguments *args, const void *data, size_t size)
+{
+	if (args->structureOutput == NULL || args->structureOutputSize < size) {
+		return kIOReturnNoSpace;
+	}
+	memcpy(args->structureOutput, data, size);
+	args->structureOutputSize = (uint32_t)size;
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleAPFSContainer::manage_users(uint32_t selector, IOExternalMethodArguments *args)
+{
+	uint32_t index;
+	struct user_request request;
+	struct { uint64_t size; char data[MAX_RECORD]; } found = {};
+	struct collected all = { found.data, sizeof(found.data), 0 };
+
+	if (!read_request(args, &index)) {
+		return kIOReturnBadArgument;
+	}
+	struct apfs_target target = { 0, index };
+	if ((selector == SELECT_USER_RECORD || selector == SELECT_REMOVE_USER) && !read_request(args, &request)) {
+		return kIOReturnBadArgument;
+	}
+	IOLockLock(lock);
+	int error = shared.fs == NULL ? ENXIO : 0;
+	if (error == 0) {
+		switch (selector) {
+		case SELECT_USERS:
+		case SELECT_USERS_SIZE:
+			error = apfs_secret_users(shared.fs, index, collect, &all);
+			break;
+		case SELECT_USER_RECORD:
+			error = request.kind != RECORD_HINT ? ENOTSUP :
+			    apfs_secret_hint(shared.fs, index, request.user, collect, &all);
+			break;
+		case SELECT_REMOVE_USER:
+			error = request.kind == RECORD_HINT ?
+			    apfs_set_secret_hint(shared.fs, index, request.user, NULL, 0, apfs_now()) :
+			    apfs_remove_secret(shared.fs, index, request.user, apfs_now());
+			break;
+		case SELECT_KEY_STATE: {
+			struct apfs_info info;
+			error = apfs_volume_info(shared.fs, &target, &info);
+			found.data[0] = error == 0 && info.encrypted;
+			break;
+		}
+		}
+	}
+	IOLockUnlock(lock);
+	if (error) {
+		return to_return(error);
+	}
+	uint64_t size = sizeof(found.size) + all.used;
+	switch (selector) {
+	case SELECT_USERS_SIZE:
+		return reply(args, &size, sizeof(size));
+	case SELECT_USERS:
+		found.size = all.used / 16;
+		return reply(args, &found, (size_t)size);
+	case SELECT_USER_RECORD:
+		found.size = all.used;
+		return reply(args, &found, (size_t)size);
+	case SELECT_KEY_STATE:
+		return reply(args, found.data, 2);
+	default:
+		return kIOReturnSuccess;
+	}
+}
+
 #undef super
 #define super IOUserClient
 
@@ -787,6 +1104,52 @@ AppleAPFSUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		}
 		*args->structureVariableOutputData = data;
 		return kIOReturnSuccess;
+	}
+	switch (selector) {
+	case SELECT_REMOVE_USER:
+		if (clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+			return kIOReturnNotPrivileged;
+		}
+	/* FALLTHROUGH */
+	case SELECT_USERS:
+	case SELECT_USERS_SIZE:
+	case SELECT_USER_RECORD:
+	case SELECT_KEY_STATE:
+		return container->manage_users(selector, args);
+	case SELECT_USER_STATE: {
+		static const uint8_t no_delay[8] = {};
+		return reply(args, no_delay, sizeof(no_delay));
+	}
+	case SELECT_CRYPTO: {
+		static const uint8_t idle[32] = {};
+		uint32_t request[2];
+		if (!read_request(args, &request)) {
+			return kIOReturnBadArgument;
+		}
+		return request[1] == CRYPTO_PROGRESS ? reply(args, idle, sizeof(idle)) : kIOReturnUnsupported;
+	}
+	case SELECT_CHECK_SECRET: {
+		struct secret_request request;
+		uint8_t user[16];
+		if (!read_request(args, &request)) {
+			return kIOReturnBadArgument;
+		}
+		IOReturn result = container->check_secret(&request, user);
+		if (result != kIOReturnSuccess || args->structureOutputSize < sizeof(user)) {
+			return result;
+		}
+		return reply(args, user, sizeof(user));
+	}
+	case SELECT_ADD_USER: {
+		struct record_request request;
+		if (!read_request(args, &request)) {
+			return kIOReturnBadArgument;
+		}
+		if (clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+			return kIOReturnNotPrivileged;
+		}
+		return container->set_record(&request);
+	}
 	}
 	IOLog("apfs: unsupported user client request %u, %u bytes in, %u out\n", selector, args->structureInputSize,
 	    args->structureOutputSize);

@@ -910,6 +910,36 @@ fn without_encryption(disk: &RefCell<Vec<u8>>, volume_key: &[u8]) -> RefCell<Vec
     RefCell::new(data)
 }
 
+/// `FRESH_IMAGE` is what `newfs_apfs -C` leaves on an empty disk.
+#[test]
+#[ignore = "needs FRESH_IMAGE and APFSCK"]
+fn first_change_to_a_new_container() {
+    let path = std::env::var("FRESH_IMAGE").expect("FRESH_IMAGE is not set");
+    let disk = RefCell::new(fs::read(path).unwrap());
+    let image = Image {
+        path: std::env::temp_dir().join(format!("apfs-write-fresh-{}", std::process::id())),
+    };
+    let volume = NewVolume {
+        name: "First",
+        uuid: [7; 16],
+        role: 0,
+        group: [0; 16],
+        case_sensitive: false,
+        secret: None,
+    };
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let index = fs.create_volume(&volume, NOW).unwrap();
+    fs.commit().unwrap();
+    for round in 0..20 {
+        let name = format!("file {round}");
+        let id = fs.create(index, 2, &name, &file(0o100644), NOW).unwrap();
+        fs.write(index, id, 0, &[round; 9000], NOW).unwrap();
+        fs.commit().unwrap();
+    }
+    fs.close().unwrap();
+    image.check(&disk, "after the first changes");
+}
+
 /// `ENCRYPTED_IMAGE` is the container inside `apfs_encrypted.dmg` of the dfvfs project.
 #[test]
 #[ignore = "needs ENCRYPTED_IMAGE and APFSCK"]
@@ -1045,7 +1075,7 @@ fn passwords_can_be_changed() {
     let wrong = fs.set_secret(1, b"wrong", &secret([7; 16], b"second"), NOW);
     assert_eq!(wrong, Err(Error::WrongSecret));
     assert_eq!(
-        fs.remove_secret(1, b"first", &[7; 16], NOW),
+        fs.remove_secret(1, Some(b"first"), &[7; 16], NOW),
         Err(Error::LastSecret)
     );
     fs.set_secret(1, b"first", &secret([7; 16], b"second"), NOW)
@@ -1073,7 +1103,7 @@ fn passwords_can_be_changed() {
     );
     for user in fs.secret_users(1).unwrap() {
         if (12..40).contains(&user[0]) && user == [user[0]; 16] {
-            fs.remove_secret(1, recovery, &user, NOW).unwrap();
+            fs.remove_secret(1, Some(recovery), &user, NOW).unwrap();
         }
     }
     fs.close().unwrap();
@@ -1087,9 +1117,10 @@ fn passwords_can_be_changed() {
         fs.check_secret(1, Some(&[8; 16]), &[9; 9]),
         Err(Error::WrongSecret)
     );
-    fs.check_secret(1, Some(&[9; 16]), &[9; 9]).unwrap();
+    assert_eq!(fs.check_secret(1, None, &[9; 9]), Ok([9; 16]));
     for number in 0..12 {
-        fs.remove_secret(1, recovery, &[number; 16], NOW).unwrap();
+        fs.remove_secret(1, Some(recovery), &[number; 16], NOW)
+            .unwrap();
     }
     fs.close().unwrap();
     check("one user");
