@@ -7,6 +7,7 @@ use crate::{Device, Error, Result, Volume, keybag, omap};
 
 const MAGIC: [u8; 4] = *b"NXSB";
 const INCOMPAT_V2: u64 = 0x2;
+const MAX_CHECKPOINTS: u32 = 1 << 16;
 const MAX_VOLUMES: usize = 100;
 const NOT_CONTIGUOUS: u32 = 0x8000_0000;
 
@@ -82,10 +83,9 @@ impl<D: Device> Container<D> {
     }
 
     pub(crate) fn latest_superblock(&self) -> Result<Vec<u8>> {
+        // A power loss can leave this copy half written. It is only needed for the place of the
+        // checkpoints, which never changes and which the checkpoint has to confirm.
         let first = self.read_block(0)?;
-        if !self.superblock_valid(&first) {
-            return Err(Error::Corrupt("container superblock"));
-        }
         let blocks = u32_at(&first, 104)?;
         let base = u64_at(&first, 112)?;
         if blocks & NOT_CONTIGUOUS != 0 {
@@ -93,12 +93,12 @@ impl<D: Device> Container<D> {
         }
         let end = base
             .checked_add(u64::from(blocks))
-            .filter(|end| *end <= self.block_count)
+            .filter(|end| *end <= self.block_count && blocks <= MAX_CHECKPOINTS)
             .ok_or(Error::Corrupt("checkpoint area"))?;
         let mut best: Option<(u64, Vec<u8>)> = None;
         for index in base..end {
             let block = self.read_block(index)?;
-            if !self.superblock_valid(&block) {
+            if !self.superblock_valid(&block) || block.get(104..120) != first.get(104..120) {
                 continue;
             }
             let xid = u64_at(&block, 16)?;
