@@ -30,6 +30,8 @@
 #include "apfs.h"
 
 void memset_pattern16(void *data, const void *pattern, size_t len);
+errno_t VNOP_OPEN(vnode_t vp, int flags, vfs_context_t context);
+errno_t VNOP_CLOSE(vnode_t vp, int flags, vfs_context_t context);
 
 #define ROOT_ID 2
 #define PARENT_OF_ROOT 1
@@ -2577,6 +2579,26 @@ mount_snapshot(mount_t mp, const struct fs_snapshot_mount_args *args)
 	return error;
 }
 
+/* The kernel closes and releases this device at unmount, but leaves opening it to the file system. */
+static int
+hold_role_device(const char *path, int flags, vnode_t *out)
+{
+	vfs_context_t context = vfs_context_kernel();
+	int error = vnode_lookup(path, 0, out, context);
+	if (error) {
+		return error;
+	}
+	error = vnode_ref(*out);
+	if (error == 0) {
+		error = VNOP_OPEN(*out, flags, context);
+		if (error) {
+			vnode_rele(*out);
+		}
+	}
+	vnode_put(*out);
+	return error;
+}
+
 static int
 mount_role(mount_t mp, const fs_role_mount_args_t *args)
 {
@@ -2584,21 +2606,31 @@ mount_role(mount_t mp, const fs_role_mount_args_t *args)
 	const uint32_t known = VFS_DATA_ROLE | VFS_VM_ROLE | VFS_PREBOOT_ROLE | VFS_RECOVERY_ROLE;
 	uint16_t role = (args->mount_role & ~known) == 0 ? (uint16_t)args->mount_role : 0;
 	struct apfs_target target = { 0 };
-	char name[32];
+	char name[32], path[40];
 	uint32_t dev;
+	vnode_t device;
 
 	if (role == 0 || from->container == &from->own) {
 		return ENOTSUP;
 	}
 	int error = apfs_media_find(from->container, role, from->info.group, &target.index, &dev, name, sizeof(name));
-	if (error == 0) {
-		error = mount_related(mp, from, target, (int32_t)dev, !vfs_isrdonly(mp));
+	if (error) {
+		return error;
 	}
-	if (error == 0) {
-		struct vfsstatfs *stat = vfs_statfs(mp);
-		snprintf(stat->f_mntfromname, sizeof(stat->f_mntfromname), "/dev/%s", name);
+	snprintf(path, sizeof(path), "/dev/%s", name);
+	int flags = vfs_isrdonly(mp) ? FREAD : FREAD | FWRITE;
+	error = hold_role_device(path, flags, &device);
+	if (error) {
+		return error;
 	}
-	return error;
+	error = mount_related(mp, from, target, (int32_t)dev, !vfs_isrdonly(mp));
+	if (error) {
+		VNOP_CLOSE(device, flags, vfs_context_kernel());
+		vnode_rele(device);
+		return error;
+	}
+	strlcpy(vfs_statfs(mp)->f_mntfromname, path, sizeof(vfs_statfs(mp)->f_mntfromname));
+	return 0;
 }
 
 static int
