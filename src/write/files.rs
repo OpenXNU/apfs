@@ -25,6 +25,8 @@ const XATTR_EMBEDDED: u16 = 0x2;
 const XATTR_OWNED: u16 = 0x4;
 const RESOURCE_FORK: &str = "com.apple.ResourceFork";
 const SECURITY: &str = "com.apple.system.Security";
+const CLONED: u64 = 0x10;
+const EVER_CLONED: u64 = 0x400;
 const HAS_SECURITY: u64 = 0x40;
 const HAS_RESOURCE_FORK: u64 = 0x4000;
 const NO_RESOURCE_FORK: u64 = 0x8000;
@@ -434,7 +436,7 @@ impl<D: DeviceMut> Filesystem<D> {
 
     fn file_stream(&mut self, volume: usize, inode: &InodeRecord) -> Result<Stream> {
         match inode.stream()? {
-            Some(stream) => Ok(stream),
+            Some(stream) => self.own_stream(volume, stream),
             None => self.create_stream(volume, inode.get(InodeRecord::STREAM)?),
         }
     }
@@ -466,6 +468,58 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    /// Creates a file that shares its data blocks with another one.
+    pub fn clone_file(
+        &mut self,
+        volume: usize,
+        id: u64,
+        directory: u64,
+        name: &str,
+        now: u64,
+    ) -> Result<u64> {
+        self.begin(volume, now, 0)?;
+        self.check_free_name(volume, directory, name)?;
+        let mut source = self.check_file(volume, id)?;
+        self.run(|fs| {
+            let new = fs.next_id(volume)?;
+            let stream = source.stream()?;
+            if stream.is_none() {
+                source.set(InodeRecord::STREAM, new)?;
+            }
+            if let Some(stream) = stream {
+                let shared = fs.share_stream(volume, &stream)?;
+                source.set_internal(EVER_CLONED, true)?;
+                fs.put_inode(volume, &source)?;
+                source.set_internal(CLONED, true)?;
+                source.set_stream(&shared)?;
+                source.set(InodeRecord::STREAM, shared.id)?;
+            }
+            source.id = new;
+            source.set(InodeRecord::PARENT, directory)?;
+            source.set32(InodeRecord::LINKS, 1)?;
+            source.set(InodeRecord::CHANGED, now)?;
+            source.set_name(name);
+            fs.put_inode(volume, &source)?;
+            let mut names = Vec::new();
+            for name in fs.volume(volume)?.xattrs(id)? {
+                names.push(name?);
+            }
+            for name in names {
+                let raw = named_key(id, RecordKey::XATTR, &name);
+                let old = fs.find(&fs.records(volume)?, &raw)?;
+                let old = old.ok_or(Error::Corrupt("extended attribute"))?;
+                let data = fs.volume(volume)?.xattr(id, &name)?;
+                let owned = u16_at(&old, 0)? & XATTR_OWNED;
+                fs.put_xattr(volume, new, &name, &data, owned)?;
+            }
+            let entry = EntryRecord::new(new, now, source.mode()?);
+            fs.put_entry(volume, directory, name, &entry)?;
+            fs.touch_directory(volume, directory, 1)?;
+            fs.add(volume, FILES, 1)?;
+            Ok(new)
+        })
+    }
+
     fn put_changed_file(
         &mut self,
         volume: usize,
@@ -473,6 +527,10 @@ impl<D: DeviceMut> Filesystem<D> {
         stream: &Stream,
     ) -> Result<()> {
         inode.set_stream(stream)?;
+        if inode.get(InodeRecord::STREAM)? != stream.id {
+            inode.set(InodeRecord::STREAM, stream.id)?;
+            inode.set_internal(CLONED, true)?;
+        }
         let generation = inode.get32(InodeRecord::GENERATION)?;
         inode.set32(InodeRecord::GENERATION, generation.wrapping_add(1))?;
         inode.set(InodeRecord::MODIFIED, self.now)?;

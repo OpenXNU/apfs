@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -341,6 +342,20 @@ impl Run {
                 fs.link(volume, id, parent, &name, NOW).unwrap();
                 self.model.names.insert((parent, name), id);
             }
+            (74..77, Some((_, id))) if is_file(&id, &self.model) => {
+                let new = fs.clone_file(volume, id, parent, &name, NOW).unwrap();
+                self.model.names.insert((parent, name), new);
+                let data = self.model.files[&id].clone();
+                self.model.files.insert(new, data);
+                let copies: Vec<_> = self
+                    .model
+                    .xattrs
+                    .iter()
+                    .filter(|((owner, _), _)| *owner == id)
+                    .map(|((_, name), data)| ((new, name.clone()), data.clone()))
+                    .collect();
+                self.model.xattrs.extend(copies);
+            }
             (74..82, Some((old, id))) => {
                 let old_name = (old.0, &old.1[..]);
                 match fs.rename(volume, old_name, (parent, &name), NOW) {
@@ -586,4 +601,72 @@ fn fills_up_and_empties() {
     fs.close().unwrap();
     image.check(&disk, "empty again");
     assert!(fs.free_blocks() + 100 > before);
+}
+
+struct OnFile(fs::File);
+
+impl Device for OnFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+        self.0.read_exact_at(buf, offset).map_err(|_| ReadError)
+    }
+}
+
+impl DeviceMut for OnFile {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), WriteError> {
+        self.0.write_all_at(data, offset).map_err(|_| WriteError)
+    }
+
+    fn flush(&self) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+/// `WRITABLE_IMAGE` is a scratch copy of a container made by macOS.
+#[test]
+#[ignore = "needs WRITABLE_IMAGE and APFSCK"]
+fn changes_a_container_made_by_macos() {
+    let path = std::env::var("WRITABLE_IMAGE").expect("WRITABLE_IMAGE is not set");
+    let check = || {
+        let tool = std::env::var("APFSCK").expect("APFSCK is not set");
+        let output = Command::new(tool).arg("-cuw").arg(&path).output().unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+            + &String::from_utf8_lossy(&output.stdout)
+    };
+    let before = check();
+    let disk = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let mut fs = Filesystem::open(OnFile(disk)).unwrap();
+    let new = NewVolume {
+        name: "VM",
+        role: 8,
+        uuid: [7; 16],
+        group: [0; 16],
+        case_sensitive: false,
+    };
+    let volume = fs.create_volume(&new, NOW).unwrap();
+    let mut run = Run::new(0x1357_2468, 50_000);
+    for _ in 0..300 {
+        run.step(&mut fs, volume);
+    }
+    fs.close().unwrap();
+    assert!(read_volume(&fs.volume(volume).unwrap()) == run.model);
+    assert_eq!(check(), before);
+    let mut names = 0;
+    for index in 0..volume {
+        if fs.volume(index).unwrap().is_sealed() {
+            continue;
+        }
+        let directory = fs.create(index, 2, "openxnu", &file(0o40755), NOW).unwrap();
+        for step in 0..500 {
+            let id = fs.create(index, directory, &format!("{step}"), &file(0o100644), NOW);
+            fs.write(index, id.unwrap(), 0, &[1; 6000], NOW).unwrap();
+            names += 1;
+        }
+    }
+    assert!(names > 0);
+    fs.close().unwrap();
+    assert_eq!(check(), before);
 }

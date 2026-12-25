@@ -233,23 +233,23 @@ impl<D: DeviceMut> Filesystem<D> {
         self.set_references(volume, &target)
     }
 
-    /// Drops one reference to a range of file blocks and frees what nothing uses any more.
-    fn drop_reference(&mut self, volume: usize, start: u64, len: u64) -> Result<()> {
+    /// Adds or drops one user of a range of file blocks and frees what nothing uses any more.
+    fn change_reference(&mut self, volume: usize, start: u64, len: u64, delta: i32) -> Result<()> {
         let mut target = self.references(volume)?;
-        let drop = Reference {
+        let change = Reference {
             start,
             len,
             kind: UPDATE,
             owner: NO_OWNER,
-            count: -1,
+            count: delta,
         };
         let mut at = start;
-        while at < drop.end() {
+        while at < change.end() {
             let found = self.reference_before(&target, at)?;
             if let Some(found) = found.filter(|found| found.end() > at) {
-                let stop = drop.end().min(found.end());
+                let stop = change.end().min(found.end());
                 let mut middle = self.cut_reference(&mut target, &found, at, stop)?;
-                middle.count -= 1;
+                middle.count += delta;
                 if middle.count != 0 {
                     self.put_reference(&mut target, &middle)?;
                 } else if middle.kind == NEW {
@@ -261,8 +261,8 @@ impl<D: DeviceMut> Filesystem<D> {
             if self.last_snapshot(Owner::Volume(volume))? == 0 {
                 return Err(Error::Corrupt("file block without a reference"));
             }
-            let stop = self.next_reference(&target, at, drop.end())?;
-            self.put_reference(&mut target, &drop.cut(at, stop))?;
+            let stop = self.next_reference(&target, at, change.end())?;
+            self.put_reference(&mut target, &change.cut(at, stop))?;
             at = stop;
         }
         self.set_references(volume, &target)
@@ -310,7 +310,7 @@ impl<D: DeviceMut> Filesystem<D> {
                     stream.sparse = stream.sparse.saturating_sub(cut_to - cut_from);
                 } else {
                     let start = extent.block + (cut_from - extent.start) / block;
-                    self.drop_reference(volume, start, (cut_to - cut_from) / block)?;
+                    self.change_reference(volume, start, (cut_to - cut_from) / block, -1)?;
                 }
             }
         }
@@ -448,6 +448,10 @@ impl<D: DeviceMut> Filesystem<D> {
                 && self.space.is_fresh_run(start, (last - first) / size)
         });
         let reuse = reuse.map(|extent| extent.block + (first - extent.start) / size);
+        let reuse = match reuse {
+            Some(block) if self.has_one_user(volume, block, (last - first) / size)? => reuse,
+            _ => None,
+        };
         if reuse.is_none() {
             self.punch(volume, stream, first, last)?;
         }
@@ -533,6 +537,45 @@ impl<D: DeviceMut> Filesystem<D> {
             stream.size = size;
         }
         Ok(())
+    }
+
+    fn has_one_user(&self, volume: usize, block: u64, count: u64) -> Result<bool> {
+        let found = self.reference_before(&self.references(volume)?, block)?;
+        Ok(found.is_some_and(|found| found.count == 1 && found.end() >= block + count))
+    }
+
+    /// A new stream that shares all blocks with an old one.
+    pub(super) fn share_stream(&mut self, volume: usize, old: &Stream) -> Result<Stream> {
+        let id = self.next_id(volume)?;
+        self.create_stream(volume, id)?;
+        let size = u64::from(self.container.block_size);
+        let mut at = 0;
+        loop {
+            let found = self.extents(volume, old.id, at, u64::MAX)?;
+            let Some(last) = found.last() else {
+                return Ok(Stream { id, ..*old });
+            };
+            at = last.start + last.len;
+            for extent in &found {
+                self.put_extent(volume, id, extent)?;
+                if extent.block != 0 {
+                    self.change_reference(volume, extent.block, extent.len / size, 1)?;
+                }
+            }
+        }
+    }
+
+    /// Gives a file its own stream when another file still uses the same one.
+    pub(super) fn own_stream(&mut self, volume: usize, stream: Stream) -> Result<Stream> {
+        let at = key(stream.id, RecordKey::STREAM);
+        let count = self.find(&self.records(volume)?, &at)?;
+        let count = count.map_or(Ok(1), |val| u32_at(&val, 0))?;
+        if count <= 1 {
+            return Ok(stream);
+        }
+        let new = self.share_stream(volume, &stream)?;
+        self.edit_records(volume, &at, Edit::Put(&(count - 1).to_le_bytes()))?;
+        Ok(new)
     }
 
     pub(super) fn create_stream(&mut self, volume: usize, id: u64) -> Result<Stream> {
