@@ -416,3 +416,174 @@ fn random_changes_with_small_files() {
 fn random_changes_with_large_files() {
     stress("random-large", &["-s"], 0xfeed_beef_1234, 12, 150, 120_000);
 }
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn random_changes_between_snapshots() {
+    let (image, disk) = Image::new("snapshots", 128, &[]);
+    let mut run = Run::new(0xabcd_1234_9999, 40_000);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let mut kept: Vec<(String, Model)> = Vec::new();
+    for round in 0..40 {
+        for _ in 0..40 {
+            run.step(&mut fs, 0);
+        }
+        if kept.len() < 2 || (kept.len() < 7 && run.random.below(2) == 0) {
+            let name = format!("snapshot {round}");
+            fs.create_snapshot(0, &name, NOW).unwrap();
+            kept.push((name, run.model.clone()));
+        } else {
+            let index = run.random.below(kept.len() as u64) as usize;
+            fs.delete_snapshot(0, &kept.remove(index).0, NOW).unwrap();
+        }
+        assert!(
+            read_volume(&fs.volume(0).unwrap()) == run.model,
+            "round {round}"
+        );
+        fs.close().unwrap();
+        image.check(&disk, &format!("snapshot round {round}"));
+        let container = Container::open(Disk(&disk)).unwrap();
+        let volume = container.volume(0).unwrap();
+        for (name, model) in &kept {
+            let snapshot = volume.open_snapshot(name).unwrap();
+            assert!(read_volume(&snapshot) == *model, "round {round}, {name}");
+        }
+    }
+    while let Some((name, _)) = kept.pop() {
+        fs.delete_snapshot(0, &name, NOW).unwrap();
+        fs.close().unwrap();
+        image.check(&disk, "deleted snapshot");
+    }
+    assert!(read_volume(&fs.volume(0).unwrap()) == run.model);
+}
+
+#[derive(Default)]
+struct Log {
+    writes: Vec<(u64, Vec<u8>)>,
+    flushes: Vec<usize>,
+}
+
+struct Logged<'a>(Disk<'a>, &'a RefCell<Log>);
+
+impl Device for Logged<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+        self.0.read_at(offset, buf)
+    }
+}
+
+impl DeviceMut for Logged<'_> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), WriteError> {
+        self.1.borrow_mut().writes.push((offset, data.to_vec()));
+        self.0.write_at(offset, data)
+    }
+
+    fn flush(&self) -> Result<(), WriteError> {
+        let mut log = self.1.borrow_mut();
+        let count = log.writes.len();
+        log.flushes.push(count);
+        Ok(())
+    }
+}
+
+/// Everything before a flush is on the disk, and any sectors of what came after it may be.
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn survives_power_loss() {
+    const SECTOR: usize = 512;
+    let (image, disk) = Image::new("crash", 32, &[]);
+    let mut base = disk.borrow().clone();
+    let log = RefCell::new(Log::default());
+    let mut run = Run::new(0x5555_1234_0001, 30_000);
+    let mut fs = Filesystem::open(Logged(Disk(&disk), &log)).unwrap();
+    let mut states = BTreeMap::from([(fs.container().transaction(), run.model.clone())]);
+    states.insert(1, run.model.clone());
+    for round in 0..40 {
+        for _ in 0..12 {
+            run.step(&mut fs, 0);
+        }
+        if round % 9 == 5 {
+            fs.create_snapshot(0, &format!("{round}"), NOW).unwrap();
+        } else if round % 9 == 8 {
+            fs.delete_snapshot(0, &format!("{}", round - 3), NOW)
+                .unwrap();
+            fs.commit().unwrap();
+        } else {
+            fs.commit().unwrap();
+        }
+        let container = Container::open(Disk(&disk)).unwrap();
+        states.insert(container.transaction(), run.model.clone());
+    }
+    let log = log.borrow();
+    let mut random = Random(0x7777_0001);
+    let (mut start, mut checked) = (0, 0);
+    let mut seen = std::collections::BTreeSet::new();
+    for end in &log.flushes {
+        for attempt in 0..3 {
+            let mut torn = base.clone();
+            for (offset, data) in &log.writes[start..*end] {
+                let sectors = data.chunks(SECTOR).enumerate();
+                let whole = random.below(3);
+                for (index, sector) in sectors {
+                    if whole == 0 || (whole == 1 && random.below(2) == 0) {
+                        let at = *offset as usize + index * SECTOR;
+                        torn[at..at + sector.len()].copy_from_slice(sector);
+                    }
+                }
+            }
+            let torn = RefCell::new(torn);
+            {
+                let container = Container::open(Disk(&torn)).unwrap();
+                let xid = container.transaction();
+                let model = read_volume(&container.volume(0).unwrap());
+                assert!(
+                    model == states[&xid],
+                    "write {start}, attempt {attempt}, state {xid}"
+                );
+                seen.insert(xid);
+            }
+            if attempt == 0 {
+                let mut fs = Filesystem::open(Disk(&torn)).unwrap();
+                fs.create(0, 2, "after the crash", &file(0o100644), NOW)
+                    .unwrap();
+                fs.close().unwrap();
+                image.check(&torn, &format!("crash at write {start}"));
+            }
+            checked += 1;
+        }
+        for (offset, data) in &log.writes[start..*end] {
+            let at = *offset as usize;
+            base[at..at + data.len()].copy_from_slice(data);
+        }
+        start = *end;
+    }
+    assert!(checked > 200 && seen.len() > 35, "{checked} {}", seen.len());
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn fills_up_and_empties() {
+    let (image, disk) = Image::new("full", 24, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let before = fs.free_blocks();
+    let mut ids = Vec::new();
+    let error = loop {
+        let name = format!("file {}", ids.len());
+        let made = fs.create(0, 2, &name, &file(0o100644), NOW).and_then(|id| {
+            ids.push(name.clone());
+            fs.write(0, id, 0, &[5; 50_000], NOW)
+        });
+        if let Err(error) = made {
+            break error;
+        }
+    };
+    assert_eq!(error, Error::NoSpace);
+    assert!(ids.len() > 300, "{}", ids.len());
+    fs.close().unwrap();
+    image.check(&disk, "full");
+    for name in ids {
+        fs.remove(0, 2, &name, false, NOW).unwrap();
+    }
+    fs.close().unwrap();
+    image.check(&disk, "empty again");
+    assert!(fs.free_blocks() + 100 > before);
+}

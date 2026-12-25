@@ -365,18 +365,28 @@ fn rejects_other_data() {
     assert_eq!(open(&[0; 8192]), Some(apfs::Error::NotApfs));
 }
 
+struct Changed<'a>(Memory<'a>, Option<u64>);
+
+impl Device for Changed<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), ReadError> {
+        self.0.read_at(offset, buf)?;
+        let at = self.1.and_then(|at| at.checked_sub(offset));
+        if let Some(byte) = at.and_then(|at| buf.get_mut(at as usize)) {
+            *byte ^= 1;
+        }
+        Ok(())
+    }
+}
+
 #[test]
 #[ignore = "needs SEALED_IMAGE, a container whose first volume is sealed"]
 fn detects_changes_under_a_seal() {
     let path = std::env::var("SEALED_IMAGE").expect("SEALED_IMAGE is not set");
-    let mut image = std::fs::read(path).unwrap();
-    let check = |image: &[u8]| {
-        let container = Container::open(Memory::new(image, u32::MAX))?;
-        container.volume(0)?.check_seal()
+    let image = std::fs::read(path).unwrap();
+    let check = |changed: Option<u64>| {
+        let device = Changed(Memory::new(&image, u32::MAX), changed);
+        Container::open(device)?.volume(0)?.check_seal()
     };
-    let before = check(&image).unwrap();
-    assert!(before.nodes > 1 && before.segments > 0);
-
     let volume_file = {
         let container = Container::open(Memory::new(&image, u32::MAX)).unwrap();
         let volume = container.volume(0).unwrap();
@@ -404,7 +414,12 @@ fn detects_changes_under_a_seal() {
         .chunks(4096)
         .position(|block| block.starts_with(&data))
         .unwrap();
-    image[block * 4096 + 100] ^= 1;
-    let after = check(&image).unwrap();
+    let changed = block as u64 * 4096 + 100;
+    let (before, after) = std::thread::scope(|scope| {
+        let before = scope.spawn(|| check(None).unwrap());
+        let after = check(Some(changed)).unwrap();
+        (before.join().unwrap(), after)
+    });
+    assert!(before.nodes > 1 && before.segments > 0);
     assert!(after.damaged.contains(&id) || after.damaged.len() > before.damaged.len());
 }

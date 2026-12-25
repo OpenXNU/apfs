@@ -2,7 +2,7 @@ use crate::block::{ObjectType, is_physical, u32_at, u64_at};
 use crate::tree::{Key, Space, Tree};
 use crate::{Container, Device, Error, Result};
 
-const DELETED: u32 = 0x1;
+pub(crate) const DELETED: u32 = 0x1;
 const ENCRYPTED: u32 = 0x4;
 const NO_HEADER: u32 = 0x8;
 

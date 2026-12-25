@@ -3,6 +3,7 @@ mod files;
 mod node;
 mod overlay;
 mod records;
+mod snapshots;
 mod space;
 mod streams;
 mod volumes;
@@ -37,6 +38,8 @@ struct VolumeState {
 }
 
 /// A container opened for writing. Changes become permanent with `commit`.
+const MAX_VOLUME_NAME: usize = 255;
+
 pub struct Filesystem<D> {
     container: Container<Overlay<D>>,
     superblock: Vec<u8>,

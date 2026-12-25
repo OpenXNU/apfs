@@ -4,13 +4,12 @@ use core::cmp::Ordering;
 use super::node::{Change, Layout, Order, Record, new_info, put_info};
 use super::{Filesystem, Owner};
 use crate::block::{ObjectType, PHYSICAL, finish, put_u32, put_u64, u64_at};
-use crate::omap::{self, Mapping};
+use crate::omap::{self, DELETED, Mapping};
 use crate::tree::{MAX_DEPTH, Node, Shape, Space, Tree};
 use crate::{DeviceMut, Error, Result};
 
 const PHYSICAL_TREE: u32 = 0x10;
 const UNALIGNED: u32 = 0x40;
-const DELETED: u32 = 0x1;
 
 #[derive(Clone, Copy)]
 pub(super) struct Target {
@@ -453,7 +452,7 @@ impl<D: DeviceMut> Filesystem<D> {
         omap::lookup(&self.container, self.object_map(owner)?.root, oid, self.xid)
     }
 
-    fn edit_map(&mut self, owner: Owner, key: &[u8], edit: Edit<'_>) -> Result<()> {
+    pub(super) fn edit_map(&mut self, owner: Owner, key: &[u8], edit: Edit<'_>) -> Result<()> {
         let target = self.object_map(owner)?;
         let root = self.edit(&target, key, edit)?;
         self.set_map_root(owner, root)
@@ -477,14 +476,21 @@ impl<D: DeviceMut> Filesystem<D> {
     fn unassign(&mut self, owner: Owner, oid: u64) -> Result<()> {
         let old = self.current_mapping(owner, oid)?;
         let old = old.ok_or(Error::Corrupt("object is not mapped"))?;
-        if old.xid > self.last_snapshot(owner)? {
-            self.edit_map(owner, &pair(oid, old.xid), Edit::Remove)?;
-            return self.free(owner, (old.block, 1));
-        }
         let mut val = [0; 16];
         put_u32(&mut val, 0, DELETED)?;
         put_u32(&mut val, 4, self.container.block_size)?;
-        self.edit_map(owner, &pair(oid, self.xid), Edit::Insert(&val))
+        let key = pair(oid, self.xid);
+        if old.xid <= self.last_snapshot(owner)? {
+            return self.edit_map(owner, &key, Edit::Insert(&val));
+        }
+        let map = self.object_map(owner)?.root;
+        let older = omap::lookup(&self.container, map, oid, old.xid - 1)?;
+        let edit = match older {
+            Some(_) => Edit::Rekey(&key, &val),
+            None => Edit::Remove,
+        };
+        self.edit_map(owner, &pair(oid, old.xid), edit)?;
+        self.free(owner, (old.block, 1))
     }
 
     /// An empty tree in a new block. Virtual trees get a new object number.

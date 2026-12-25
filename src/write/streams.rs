@@ -4,7 +4,7 @@ use super::edit::{Edit, Target};
 use super::node::Order;
 use super::records::{Stream, key, numbered_key};
 use super::{Filesystem, Owner};
-use crate::block::{ObjectType, put_u64, u32_at, u64_at, zeroed};
+use crate::block::{ObjectType, put_u32, put_u64, u32_at, u64_at, zeroed};
 use crate::tree::Key;
 use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
@@ -13,7 +13,7 @@ const LENGTH: u64 = u64::MAX >> 8;
 const KIND_SHIFT: u32 = 60;
 const NEW: u8 = 1;
 const UPDATE: u8 = 2;
-const NO_OWNER: u64 = 0;
+const NO_OWNER: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
 struct Extent {
@@ -36,7 +36,7 @@ impl Extent {
 }
 
 #[derive(Clone, Copy)]
-struct Reference {
+pub(super) struct Reference {
     start: u64,
     len: u64,
     kind: u8,
@@ -45,7 +45,7 @@ struct Reference {
 }
 
 impl Reference {
-    fn parse(key: &[u8], val: &[u8]) -> Result<Self> {
+    pub fn parse(key: &[u8], val: &[u8]) -> Result<Self> {
         let head = u64_at(val, 0)?;
         Ok(Self {
             start: RecordKey::parse(key)?.id,
@@ -125,13 +125,11 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    fn edit_references(&mut self, volume: usize, at: u64, edit: Edit<'_>) -> Result<()> {
-        let target = self.references(volume)?;
-        let root = self.edit(&target, &key(at, RecordKey::EXTENT_REF), edit)?;
-        put_u64(&mut self.state_mut(volume)?.data, 144, root)
+    fn set_references(&mut self, volume: usize, target: &Target) -> Result<()> {
+        put_u64(&mut self.state_mut(volume)?.data, 144, target.root)
     }
 
-    fn put_reference(&mut self, volume: usize, reference: &Reference) -> Result<()> {
+    fn put_reference(&mut self, target: &mut Target, reference: &Reference) -> Result<()> {
         if reference.len == 0 {
             return Ok(());
         }
@@ -139,22 +137,83 @@ impl<D: DeviceMut> Filesystem<D> {
         let head = reference.len | u64::from(reference.kind) << KIND_SHIFT;
         put_u64(&mut val, 0, head)?;
         put_u64(&mut val, 8, reference.owner)?;
-        crate::block::put_u32(&mut val, 16, reference.count as u32)?;
-        self.edit_references(volume, reference.start, Edit::Put(&val))
+        put_u32(&mut val, 16, reference.count as u32)?;
+        let key = key(reference.start, RecordKey::EXTENT_REF);
+        target.root = self.edit(target, &key, Edit::Put(&val))?;
+        Ok(())
     }
 
-    fn reference_before(&self, volume: usize, block: u64) -> Result<Option<Reference>> {
-        let found = self.floor(
-            &self.references(volume)?,
-            &key(block, RecordKey::EXTENT_REF),
-        )?;
+    fn reference_before(&self, target: &Target, block: u64) -> Result<Option<Reference>> {
+        let found = self.floor(target, &key(block, RecordKey::EXTENT_REF))?;
         found
             .map(|(key, val)| Reference::parse(&key, &val))
             .transpose()
     }
 
+    /// Takes the part of a record between two blocks out of the tree.
+    fn cut_reference(
+        &mut self,
+        target: &mut Target,
+        found: &Reference,
+        at: u64,
+        stop: u64,
+    ) -> Result<Reference> {
+        if found.start < at {
+            self.put_reference(target, &found.cut(0, at))?;
+        } else {
+            let key = key(found.start, RecordKey::EXTENT_REF);
+            target.root = self.edit(target, &key, Edit::Remove)?;
+        }
+        self.put_reference(target, &found.cut(stop, u64::MAX))?;
+        Ok(found.cut(at, stop))
+    }
+
+    /// First block at or after `at` that has a record, up to `end`.
+    fn next_reference(&self, target: &Target, at: u64, end: u64) -> Result<u64> {
+        let first = RecordKey::first(at, RecordKey::EXTENT_REF);
+        Ok(match self.tree(target)?.ceil(&first)? {
+            Some(cursor) => end.min(RecordKey::parse(cursor.record()?.0)?.id),
+            None => end,
+        })
+    }
+
+    pub(super) fn merge_reference(
+        &mut self,
+        volume: usize,
+        target: &mut Target,
+        old: &Reference,
+    ) -> Result<()> {
+        let mut at = old.start;
+        while at < old.end() {
+            let found = self.reference_before(target, at)?;
+            let Some(found) = found.filter(|found| found.end() > at) else {
+                let stop = self.next_reference(target, at, old.end())?;
+                self.put_reference(target, &old.cut(at, stop))?;
+                at = stop;
+                continue;
+            };
+            if found.kind != UPDATE {
+                return Err(Error::Corrupt("file block has two owners"));
+            }
+            let stop = old.end().min(found.end());
+            let update = self.cut_reference(target, &found, at, stop)?;
+            let sum = Reference {
+                count: old.count + update.count,
+                ..old.cut(at, stop)
+            };
+            if sum.count != 0 {
+                self.put_reference(target, &sum)?;
+            } else if sum.kind == NEW {
+                self.free(Owner::Volume(volume), (at, stop - at))?;
+            }
+            at = stop;
+        }
+        Ok(())
+    }
+
     fn add_reference(&mut self, volume: usize, owner: u64, start: u64, len: u64) -> Result<()> {
-        let before = self.reference_before(volume, start)?.filter(|before| {
+        let mut target = self.references(volume)?;
+        let before = self.reference_before(&target, start)?.filter(|before| {
             before.end() == start && (before.kind, before.owner, before.count) == (NEW, owner, 1)
         });
         let reference = match before {
@@ -170,29 +229,29 @@ impl<D: DeviceMut> Filesystem<D> {
                 count: 1,
             },
         };
-        self.put_reference(volume, &reference)
+        self.put_reference(&mut target, &reference)?;
+        self.set_references(volume, &target)
     }
 
     /// Drops one reference to a range of file blocks and frees what nothing uses any more.
     fn drop_reference(&mut self, volume: usize, start: u64, len: u64) -> Result<()> {
-        let end = start + len;
+        let mut target = self.references(volume)?;
+        let drop = Reference {
+            start,
+            len,
+            kind: UPDATE,
+            owner: NO_OWNER,
+            count: -1,
+        };
         let mut at = start;
-        while at < end {
-            let found = self.reference_before(volume, at)?;
+        while at < drop.end() {
+            let found = self.reference_before(&target, at)?;
             if let Some(found) = found.filter(|found| found.end() > at) {
-                let stop = end.min(found.end());
-                if found.start < at {
-                    self.put_reference(volume, &found.cut(0, at))?;
-                } else {
-                    self.edit_references(volume, found.start, Edit::Remove)?;
-                }
-                self.put_reference(volume, &found.cut(stop, u64::MAX))?;
-                let middle = Reference {
-                    count: found.count - 1,
-                    ..found.cut(at, stop)
-                };
+                let stop = drop.end().min(found.end());
+                let mut middle = self.cut_reference(&mut target, &found, at, stop)?;
+                middle.count -= 1;
                 if middle.count != 0 {
-                    self.put_reference(volume, &middle)?;
+                    self.put_reference(&mut target, &middle)?;
                 } else if middle.kind == NEW {
                     self.free(Owner::Volume(volume), (at, stop - at))?;
                 }
@@ -202,25 +261,11 @@ impl<D: DeviceMut> Filesystem<D> {
             if self.last_snapshot(Owner::Volume(volume))? == 0 {
                 return Err(Error::Corrupt("file block without a reference"));
             }
-            let tree = self.references(volume)?;
-            let next = self
-                .tree(&tree)?
-                .ceil(&RecordKey::first(at, RecordKey::EXTENT_REF))?;
-            let stop = match next {
-                Some(cursor) => end.min(RecordKey::parse(cursor.record()?.0)?.id),
-                None => end,
-            };
-            let update = Reference {
-                start: at,
-                len: stop - at,
-                kind: UPDATE,
-                owner: NO_OWNER,
-                count: -1,
-            };
-            self.put_reference(volume, &update)?;
+            let stop = self.next_reference(&target, at, drop.end())?;
+            self.put_reference(&mut target, &drop.cut(at, stop))?;
             at = stop;
         }
-        Ok(())
+        self.set_references(volume, &target)
     }
 
     fn put_extent(&mut self, volume: usize, stream: u64, extent: &Extent) -> Result<()> {
