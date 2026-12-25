@@ -20,6 +20,7 @@
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 #include <sys/xattr.h>
+#include <miscfs/fifofs/fifo.h>
 #include <IOKit/IOLib.h>
 
 #include "apfs.h"
@@ -87,6 +88,7 @@ static lck_mtx_t *nodes_lock;
 static vfstable_t registration;
 static int (**vnode_ops)(void *);
 static int (**snapshot_ops)(void *);
+static int (**fifo_ops)(void *);
 
 void *
 apfs_alloc(size_t size)
@@ -298,7 +300,7 @@ make_vnode(struct node *node, mount_t mp, vnode_t parent, struct componentname *
 		.vnfs_str = "apfs",
 		.vnfs_dvp = parent,
 		.vnfs_fsnode = node,
-		.vnfs_vops = special ? snapshot_ops : vnode_ops,
+		.vnfs_vops = special ? snapshot_ops : type == VFIFO ? fifo_ops : vnode_ops,
 		.vnfs_markroot = node->attributes.id == ROOT_ID,
 		.vnfs_filesize = type == VREG ? (off_t)node->attributes.size : 0,
 		.vnfs_cnp = name,
@@ -839,10 +841,17 @@ op_pageout(struct vnop_pageout_args *ap)
 	}
 	if (!volume->writable) {
 		error = EROFS;
-	} else if (ubc_upl_map(ap->a_pl, &pages) != KERN_SUCCESS) {
-		error = EIO;
-	} else {
-		struct apfs_fs *fs = enter(volume);
+	} else if (ap->a_flags & (UPL_IOSYNC | UPL_MSYNC)) {
+		enter(volume);
+	} else if (!lck_mtx_try_lock(volume->container->lock)) {
+		/* The holder may be waiting for the memory that this would free. */
+		error = EAGAIN;
+	}
+	if (error == 0 && ubc_upl_map(ap->a_pl, &pages) != KERN_SUCCESS) {
+		error = leave(volume, EIO);
+	}
+	if (error == 0) {
+		struct apfs_fs *fs = volume->container->fs;
 		uint64_t offset = (uint64_t)ap->a_f_offset;
 		if (!node->gone && offset < node->attributes.size) {
 			size_t len = (size_t)MIN((uint64_t)size, node->attributes.size - offset);
@@ -1274,6 +1283,10 @@ op_rename(struct vnop_rename_args *ap)
 		if (old->orphan || vnode_isdir(ap->a_tvp)) {
 			vnode_recycle(ap->a_tvp);
 		}
+	}
+	if (ap->a_tvp == ap->a_fvp && node->attributes.links > 1 && !vnode_isdir(ap->a_fvp)) {
+		/* Another name of the same file, both stay. */
+		return 0;
 	}
 	vnode_update_identity(ap->a_fvp, ap->a_tdvp, ap->a_tcnp->cn_nameptr, ap->a_tcnp->cn_namelen, 0,
 	    VNODE_UPDATE_NAME | VNODE_UPDATE_PARENT | VNODE_UPDATE_CACHE);
@@ -1870,6 +1883,31 @@ static const struct vnodeopv_entry_desc snapshot_entries[] = {
 	{ NULL, NULL },
 };
 
+static const struct vnodeopv_entry_desc fifo_entries[] = {
+	{ &vnop_default_desc, (int (*)(void *))(void (*)(void))vn_default_error },
+	OP(vnop_open_desc, fifo_open),
+	OP(vnop_close_desc, fifo_close),
+	OP(vnop_read_desc, fifo_read),
+	OP(vnop_write_desc, fifo_write),
+	OP(vnop_ioctl_desc, fifo_ioctl),
+	OP(vnop_select_desc, fifo_select),
+	OP(vnop_getattr_desc, op_getattr),
+	OP(vnop_setattr_desc, op_setattr),
+	OP(vnop_remove_desc, op_remove),
+	OP(vnop_link_desc, op_link),
+	OP(vnop_rename_desc, op_rename),
+	OP(vnop_fsync_desc, op_fsync),
+	OP(vnop_inactive_desc, op_inactive),
+	OP(vnop_reclaim_desc, op_reclaim),
+	OP(vnop_pathconf_desc, op_pathconf),
+	OP(vnop_getxattr_desc, op_getxattr),
+	OP(vnop_listxattr_desc, op_listxattr),
+	OP(vnop_setxattr_desc, op_setxattr),
+	OP(vnop_removexattr_desc, op_removexattr),
+	{ NULL, NULL },
+};
+
+static const struct vnodeopv_desc fifo_table = { &fifo_ops, fifo_entries };
 static const struct vnodeopv_desc snapshot_table = { &snapshot_ops, snapshot_entries };
 
 /* A device that has no volume of its own is only read. */
@@ -1943,6 +1981,7 @@ publish_volume(struct volume *volume, mount_t mp, int32_t fsid)
 	volume->mount = mp;
 	vfs_setfsprivate(mp, volume);
 	vfs_setflags(mp, MNT_LOCAL | MNT_JOURNALED);
+	vfs_setlocklocal(mp);
 	lck_mtx_lock(nodes_lock);
 	volume->next = volumes;
 	volumes = volume;
@@ -2236,10 +2275,10 @@ static struct vfsops fs_ops = {
 int
 apfs_register(void)
 {
-	const struct vnodeopv_desc *tables[] = { &vnode_table, &snapshot_table };
+	const struct vnodeopv_desc *tables[] = { &vnode_table, &snapshot_table, &fifo_table };
 	struct vfs_fsentry entry = {
 		.vfe_vfsops = &fs_ops,
-		.vfe_vopcnt = 2,
+		.vfe_vopcnt = 3,
 		.vfe_opvdescs = (struct vnodeopv_desc **)tables,
 		.vfe_fsname = "apfs",
 		.vfe_flags = VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK | VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL |
