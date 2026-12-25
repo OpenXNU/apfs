@@ -155,6 +155,8 @@ int apfs_reclaim(struct apfs_fs *fs, const struct apfs_target *target, uint64_t 
 int apfs_reclaim_all(struct apfs_fs *fs, const struct apfs_target *target, uint64_t now);
 int apfs_rename(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *from,
     const struct apfs_place *to, uint64_t now);
+int apfs_exchange(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *from,
+    const struct apfs_place *to, uint64_t now);
 int apfs_link(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const struct apfs_place *to,
     uint64_t now);
 int apfs_write(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t offset, const void *data,

@@ -799,6 +799,22 @@ pub extern "C" fn apfs_rename(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn apfs_exchange(
+    fs: &mut Fs,
+    target: &Target,
+    from: &Place,
+    to: &Place,
+    now: u64,
+) -> c_int {
+    let mut exchange = || {
+        let volume = target.change()?;
+        fs.exchange(volume, from.get()?, to.get()?, now)
+            .map_err(errno)
+    };
+    status(exchange())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn apfs_link(fs: &mut Fs, target: &Target, id: u64, to: &Place, now: u64) -> c_int {
     let mut link = || {
         let (directory, name) = to.get()?;

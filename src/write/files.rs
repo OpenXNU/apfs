@@ -409,13 +409,7 @@ impl<D: DeviceMut> Filesystem<D> {
             }
             self.check_removable(volume, target)?;
         }
-        let mut above = to;
-        while source.kind == FileKind::Directory && above != ROOT_INODE {
-            if above == source.inode {
-                return Err(Error::InvalidName);
-            }
-            above = self.inode_record(volume, above)?.get(InodeRecord::PARENT)?;
-        }
+        self.check_not_inside(volume, to, &source)?;
         self.run(|fs| {
             if let Some(target) = &target {
                 let keep = target.kind != FileKind::Directory;
@@ -426,16 +420,72 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    /// Two entries trade places in one transaction.
+    pub fn exchange(
+        &mut self,
+        volume: usize,
+        (left, left_name): (u64, &str),
+        (right, right_name): (u64, &str),
+        now: u64,
+    ) -> Result<()> {
+        self.begin(volume, now, 0)?;
+        let first = self.volume(volume)?.lookup(left, left_name)?;
+        let second = self.volume(volume)?.lookup(right, right_name)?;
+        if first.inode == second.inode {
+            return Ok(());
+        }
+        self.check_not_inside(volume, right, &first)?;
+        self.check_not_inside(volume, left, &second)?;
+        self.run(|fs| {
+            let first_entry = fs.entry(volume, left, &first.name)?;
+            let second_entry = fs.entry(volume, right, &second.name)?;
+            fs.place_entry(volume, (left, &first), first_entry, (right, &second.name))?;
+            fs.place_entry(volume, (right, &second), second_entry, (left, &first.name))?;
+            fs.touch_directory(volume, left, 0)?;
+            if left != right {
+                fs.touch_directory(volume, right, 0)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn check_not_inside(&self, volume: usize, directory: u64, entry: &DirEntry) -> Result<()> {
+        let mut above = directory;
+        while entry.kind == FileKind::Directory && above != ROOT_INODE {
+            if above == entry.inode {
+                return Err(Error::InvalidName);
+            }
+            above = self.inode_record(volume, above)?.get(InodeRecord::PARENT)?;
+        }
+        Ok(())
+    }
+
     fn move_entry(
         &mut self,
         volume: usize,
         (from, source): (u64, &DirEntry),
         (to, new): (u64, &str),
     ) -> Result<()> {
-        let now = self.now;
-        let mut entry = self.entry(volume, from, &source.name)?;
+        let entry = self.entry(volume, from, &source.name)?;
         let key = self.entry_key(volume, from, &source.name)?;
         self.edit_records(volume, &key, Edit::Remove)?;
+        self.place_entry(volume, (from, source), entry, (to, new))?;
+        self.touch_directory(volume, from, if from == to { 0 } else { -1 })?;
+        if from != to {
+            self.touch_directory(volume, to, 1)?;
+        }
+        Ok(())
+    }
+
+    /// Writes an entry at its new place and tells its inode about it.
+    fn place_entry(
+        &mut self,
+        volume: usize,
+        (from, source): (u64, &DirEntry),
+        mut entry: EntryRecord,
+        (to, new): (u64, &str),
+    ) -> Result<()> {
+        let now = self.now;
         if from != to {
             entry.added = now;
         }
@@ -443,10 +493,6 @@ impl<D: DeviceMut> Filesystem<D> {
         if let Some(sibling) = entry.sibling()? {
             let link = numbered_key(source.inode, RecordKey::SIBLING, sibling);
             self.edit_records(volume, &link, Edit::Put(&sibling_value(to, new)))?;
-        }
-        self.touch_directory(volume, from, if from == to { 0 } else { -1 })?;
-        if from != to {
-            self.touch_directory(volume, to, 1)?;
         }
         let mut inode = self.inode_record(volume, source.inode)?;
         let primary =

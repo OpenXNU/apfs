@@ -395,6 +395,16 @@ impl Run {
                     .collect();
                 self.model.xattrs.extend(copies);
             }
+            (77..79, Some((left, id))) => {
+                let (right, other) = self.pick_name().unwrap();
+                match fs.exchange(volume, (left.0, &left.1), (right.0, &right.1), NOW) {
+                    Ok(()) => {
+                        self.model.names.insert(left, other);
+                        self.model.names.insert(right, id);
+                    }
+                    Err(error) => assert_eq!(error, Error::InvalidName),
+                }
+            }
             (74..82, Some((old, id))) => {
                 let old_name = (old.0, &old.1[..]);
                 let other = self.pick_name().filter(|_| action > 79);

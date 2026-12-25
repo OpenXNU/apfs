@@ -1572,6 +1572,65 @@ op_rename(struct vnop_rename_args *ap)
 }
 
 static int
+exchange(struct vnop_renamex_args *ap)
+{
+	vnode_t parents[] = { ap->a_fdvp, ap->a_tdvp }, files[] = { ap->a_fvp, ap->a_tvp };
+	struct volume *volume = ((struct node *)vnode_fsnode(ap->a_fdvp))->volume;
+	struct apfs_place source = place_of(ap->a_fdvp, ap->a_fcnp);
+	struct apfs_place target = place_of(ap->a_tdvp, ap->a_tcnp);
+
+	if (!volume->writable) {
+		return EROFS;
+	}
+	for (int i = 0; i < 2; i++) {
+		if (vnode_isvroot(files[i]) || vnode_mountedhere(files[i]) != NULL) {
+			return EINVAL;
+		}
+	}
+	struct apfs_fs *fs = enter(volume);
+	int error = apfs_exchange(fs, &volume->target, &source, &target, apfs_now());
+	for (int i = 0; error == 0 && i < 2; i++) {
+		error = refresh(vnode_fsnode(files[i]));
+		if (error == 0) {
+			error = refresh(vnode_fsnode(parents[i]));
+		}
+	}
+	leave(volume, 0);
+	if (error) {
+		return error;
+	}
+	cache_purge(ap->a_fvp);
+	cache_purge(ap->a_tvp);
+	vnode_update_identity(ap->a_fvp, ap->a_tdvp, ap->a_tcnp->cn_nameptr, ap->a_tcnp->cn_namelen, 0,
+	    VNODE_UPDATE_NAME | VNODE_UPDATE_PARENT | VNODE_UPDATE_CACHE);
+	vnode_update_identity(ap->a_tvp, ap->a_fdvp, ap->a_fcnp->cn_nameptr, ap->a_fcnp->cn_namelen, 0,
+	    VNODE_UPDATE_NAME | VNODE_UPDATE_PARENT | VNODE_UPDATE_CACHE);
+	return 0;
+}
+
+static int
+op_renamex(struct vnop_renamex_args *ap)
+{
+	if (ap->a_flags & ~(VFS_RENAME_SWAP | VFS_RENAME_EXCL)) {
+		return ENOTSUP;
+	}
+	if (ap->a_flags & VFS_RENAME_SWAP) {
+		return exchange(ap);
+	}
+	struct vnop_rename_args rename = {
+		.a_desc = &vnop_rename_desc,
+		.a_fdvp = ap->a_fdvp,
+		.a_fvp = ap->a_fvp,
+		.a_fcnp = ap->a_fcnp,
+		.a_tdvp = ap->a_tdvp,
+		.a_tvp = ap->a_tvp,
+		.a_tcnp = ap->a_tcnp,
+		.a_context = ap->a_context,
+	};
+	return op_rename(&rename);
+}
+
+static int
 op_fsync(struct vnop_fsync_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
@@ -2234,6 +2293,7 @@ static const struct vnodeopv_entry_desc vnode_entries[] = {
 	OP(vnop_rmdir_desc, op_rmdir),
 	OP(vnop_link_desc, op_link),
 	OP(vnop_rename_desc, op_rename),
+	OP(vnop_renamex_desc, op_renamex),
 	OP(vnop_clonefile_desc, op_clonefile),
 	OP(vnop_read_desc, op_read),
 	OP(vnop_write_desc, op_write),
@@ -2285,6 +2345,7 @@ static const struct vnodeopv_entry_desc fifo_entries[] = {
 	OP(vnop_remove_desc, op_remove),
 	OP(vnop_link_desc, op_link),
 	OP(vnop_rename_desc, op_rename),
+	OP(vnop_renamex_desc, op_renamex),
 	OP(vnop_fsync_desc, op_fsync),
 	OP(vnop_inactive_desc, op_inactive),
 	OP(vnop_reclaim_desc, op_reclaim),
@@ -2722,9 +2783,9 @@ fs_getattr(mount_t mp, struct vfs_attr *fa, __unused vfs_context_t context)
 		fa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] = format | VOL_CAP_FMT_CASE_SENSITIVE |
 		    VOL_CAP_FMT_VOL_GROUPS | VOL_CAP_FMT_SEALED;
 		fa->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT |
-		    VOL_CAP_INT_CLONE;
+		    VOL_CAP_INT_CLONE | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL;
 		fa->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT |
-		    VOL_CAP_INT_CLONE;
+		    VOL_CAP_INT_CLONE | VOL_CAP_INT_RENAME_SWAP | VOL_CAP_INT_RENAME_EXCL;
 		VFSATTR_SET_SUPPORTED(fa, f_capabilities);
 	}
 	if (VFSATTR_IS_ACTIVE(fa, f_vol_name)) {
