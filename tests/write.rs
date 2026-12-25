@@ -1,14 +1,15 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
 use apfs::{
-    Attributes, Container, Device, DeviceMut, Error, FileKind, Filesystem, NewFile, NewVolume,
-    ReadError, Volume, WriteError,
+    Attributes, Container, Device, DeviceMut, DirEntry, Error, FileKind, Filesystem, NewFile,
+    NewVolume, ReadError, Volume, WriteError,
 };
 
 const NOW: u64 = 1_800_000_000_000_000_000;
@@ -156,9 +157,11 @@ fn small_changes_stay_consistent() {
     fs.link(0, id, 2, "second", NOW).unwrap();
     fs.link(0, id, 2, "third", NOW).unwrap();
     step(&mut fs, "hard links");
-    fs.rename(0, (dir, "file"), (2, "Moved"), NOW).unwrap();
+    fs.rename(0, (dir, "file"), (2, "Moved"), false, NOW)
+        .unwrap();
     step(&mut fs, "rename");
-    fs.rename(0, (2, "Moved"), (2, "moved"), NOW).unwrap();
+    fs.rename(0, (2, "Moved"), (2, "moved"), false, NOW)
+        .unwrap();
     step(&mut fs, "rename case");
     fs.remove(0, 2, "moved", false, NOW).unwrap();
     step(&mut fs, "remove first link");
@@ -295,6 +298,14 @@ impl Run {
         found.map(|(key, id)| (key.clone(), *id))
     }
 
+    fn forget(&mut self, id: u64) {
+        self.directories.retain(|directory| *directory != id);
+        if !self.model.names.values().any(|other| *other == id) {
+            self.model.files.remove(&id);
+            self.model.xattrs.retain(|(owner, _), _| *owner != id);
+        }
+    }
+
     fn step<D: DeviceMut>(&mut self, fs: &mut Filesystem<D>, volume: usize) {
         let action = self.random.below(100);
         let parent = self.directories[self.random.below(self.directories.len() as u64) as usize];
@@ -358,12 +369,30 @@ impl Run {
             }
             (74..82, Some((old, id))) => {
                 let old_name = (old.0, &old.1[..]);
-                match fs.rename(volume, old_name, (parent, &name), NOW) {
-                    Ok(()) => {
+                let other = self.pick_name().filter(|_| action > 79);
+                let (parent, name) = other.map_or((parent, name), |(key, _)| key);
+                let replaced = self.model.names.get(&(parent, name.clone())).copied();
+                match fs.rename(volume, old_name, (parent, &name), true, NOW) {
+                    Ok(_) if replaced == Some(id) => {}
+                    Ok(found) => {
+                        assert_eq!(found, replaced);
                         self.model.names.remove(&old);
                         self.model.names.insert((parent, name), id);
+                        if let Some(replaced) = replaced {
+                            self.forget(replaced);
+                            match fs.reclaim(volume, replaced, NOW) {
+                                Ok(()) | Err(Error::NotFound) => {}
+                                Err(error) => panic!("{error}"),
+                            }
+                        }
                     }
-                    Err(error) => assert_eq!(error, Error::InvalidName),
+                    Err(error) => assert!(matches!(
+                        error,
+                        Error::InvalidName
+                            | Error::IsDirectory
+                            | Error::NotDirectory
+                            | Error::NotEmpty
+                    )),
                 }
             }
             (82..88, Some((_, id))) => {
@@ -380,11 +409,7 @@ impl Run {
             (_, Some((old, id))) => match fs.remove(volume, old.0, &old.1, false, NOW) {
                 Ok(_) => {
                     self.model.names.remove(&old);
-                    self.directories.retain(|directory| *directory != id);
-                    if !self.model.names.values().any(|other| *other == id) {
-                        self.model.files.remove(&id);
-                        self.model.xattrs.retain(|(owner, _), _| *owner != id);
-                    }
+                    self.forget(id);
                 }
                 Err(error) => assert_eq!(error, Error::NotEmpty),
             },
@@ -621,24 +646,101 @@ impl DeviceMut for OnFile {
     }
 }
 
+fn walk<D: Device>(volume: &Volume<'_, D>, mut visit: impl FnMut(u64, DirEntry)) {
+    let mut pending = vec![2];
+    while let Some(directory) = pending.pop() {
+        for entry in volume.read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            if entry.kind == FileKind::Directory {
+                pending.push(entry.inode);
+            }
+            visit(directory, entry);
+        }
+    }
+}
+
+fn digest<D: Device>(volume: &Volume<'_, D>) -> BTreeMap<(u64, String), u64> {
+    let mut found = BTreeMap::new();
+    walk(volume, |directory, entry| {
+        let mut hasher = DefaultHasher::new();
+        let inode = volume.inode(entry.inode).unwrap();
+        (inode.mode, inode.size, inode.uid, inode.flags).hash(&mut hasher);
+        if entry.kind == FileKind::Regular {
+            let mut data = vec![0; inode.size as usize];
+            volume.read(&inode, 0, &mut data).unwrap();
+            hasher.write(&data);
+        }
+        found.insert((directory, entry.name), hasher.finish());
+    });
+    found
+}
+
 /// `WRITABLE_IMAGE` is a scratch copy of a container made by macOS.
 #[test]
 #[ignore = "needs WRITABLE_IMAGE and APFSCK"]
 fn changes_a_container_made_by_macos() {
     let path = std::env::var("WRITABLE_IMAGE").expect("WRITABLE_IMAGE is not set");
-    let check = || {
+    let check = |what: &str| {
         let tool = std::env::var("APFSCK").expect("APFSCK is not set");
-        let output = Command::new(tool).arg("-cuw").arg(&path).output().unwrap();
-        String::from_utf8_lossy(&output.stderr).into_owned()
-            + &String::from_utf8_lossy(&output.stdout)
+        let output = Command::new(tool).arg("-cw").arg(&path).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).into_owned()
+            + &String::from_utf8_lossy(&output.stdout);
+        let known = ["Volume group uuid: odd", "Internal pool: non-zeroed"];
+        let mut lines = text.lines();
+        let new = lines.find(|line| !known.iter().any(|known| line.starts_with(known)));
+        assert_eq!(new, None, "{what}");
     };
-    let before = check();
     let disk = fs::File::options()
         .read(true)
         .write(true)
         .open(&path)
         .unwrap();
     let mut fs = Filesystem::open(OnFile(disk)).unwrap();
+    let old = fs.container().volume_count();
+    // The checker does not know all kinds of compressed files, and macOS left two oddities.
+    for index in 0..old {
+        let mut compressed = Vec::new();
+        let volume = fs.volume(index).unwrap();
+        walk(&volume, |directory, entry| {
+            if volume.inode(entry.inode).unwrap().is_compressed() {
+                compressed.push((directory, entry.name));
+            }
+        });
+        eprintln!("volume {index}: {} compressed files", compressed.len());
+        for (directory, name) in compressed.iter().step_by(200) {
+            let id = fs
+                .volume(index)
+                .unwrap()
+                .lookup(*directory, name)
+                .unwrap()
+                .inode;
+            let content = |fs: &Filesystem<OnFile>| {
+                let volume = fs.volume(index).unwrap();
+                let inode = volume.inode(id).unwrap();
+                let mut data = vec![0; inode.size as usize];
+                volume.read(&inode, 0, &mut data).unwrap();
+                (inode.is_compressed(), data)
+            };
+            let (_, mut before) = content(&fs);
+            fs.write(index, id, before.len() as u64, b"more", NOW)
+                .unwrap();
+            before.extend(b"more");
+            assert!(content(&fs) == (false, before), "{name}");
+        }
+        compressed.retain(|(directory, name)| {
+            let volume = fs.volume(index).unwrap();
+            let id = volume.lookup(*directory, name).unwrap().inode;
+            volume.inode(id).unwrap().is_compressed()
+        });
+        for (directory, name) in compressed {
+            fs.remove(index, directory, &name, false, NOW).unwrap();
+        }
+    }
+    fs.close().unwrap();
+    check("removed compressed files");
+    let before: Vec<_> = (0..old)
+        .map(|index| digest(&fs.volume(index).unwrap()))
+        .collect();
     let new = NewVolume {
         name: "VM",
         role: 8,
@@ -648,25 +750,27 @@ fn changes_a_container_made_by_macos() {
     };
     let volume = fs.create_volume(&new, NOW).unwrap();
     let mut run = Run::new(0x1357_2468, 50_000);
-    for _ in 0..300 {
+    for _ in 0..500 {
         run.step(&mut fs, volume);
     }
     fs.close().unwrap();
+    check("new volume");
     assert!(read_volume(&fs.volume(volume).unwrap()) == run.model);
-    assert_eq!(check(), before);
-    let mut names = 0;
-    for index in 0..volume {
-        if fs.volume(index).unwrap().is_sealed() {
-            continue;
-        }
+    for (index, before) in before.iter().enumerate() {
         let directory = fs.create(index, 2, "openxnu", &file(0o40755), NOW).unwrap();
+        fs.create_snapshot(index, "openxnu", NOW).unwrap();
         for step in 0..500 {
             let id = fs.create(index, directory, &format!("{step}"), &file(0o100644), NOW);
             fs.write(index, id.unwrap(), 0, &[1; 6000], NOW).unwrap();
-            names += 1;
         }
+        fs.close().unwrap();
+        check("changed volume");
+        fs.delete_snapshot(index, "openxnu", NOW).unwrap();
+        let mut after = digest(&fs.volume(index).unwrap());
+        after.retain(|(parent, name), _| *parent != directory && name != "openxnu");
+        assert!(after == *before, "volume {index}");
+        eprintln!("volume {index}: {} files are unchanged", after.len());
     }
-    assert!(names > 0);
     fs.close().unwrap();
-    assert_eq!(check(), before);
+    check("deleted snapshots");
 }

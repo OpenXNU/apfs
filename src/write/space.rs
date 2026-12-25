@@ -20,6 +20,7 @@ const LAST_MAP: u32 = 1;
 
 pub(super) type Run = (u64, u64);
 
+#[derive(Default)]
 struct Bitmap(Vec<u8>);
 
 impl Bitmap {
@@ -131,6 +132,7 @@ pub(super) struct Object {
 }
 
 /// The space manager together with everything else stored in the checkpoint data area.
+#[derive(Default)]
 pub(super) struct Space {
     raw: Vec<u8>,
     oid: u64,

@@ -1,5 +1,6 @@
 use alloc::vec::Vec;
 
+use super::files::{COMPRESSED, HAS_RESOURCE_FORK, NO_RESOURCE_FORK};
 use crate::block::{put_u16, put_u32, put_u64, u16_at, u32_at, u64_at, zeroed};
 use crate::file::{FIELD_DEVICE, FIELD_STREAM, name_hash};
 use crate::volume::RecordKey;
@@ -14,7 +15,7 @@ const CHILDREN_INHERIT: u8 = 0x8;
 const DO_NOT_COPY: u8 = 0x2;
 const SYSTEM: u8 = 0x20;
 const FLAG_SPARSE: u64 = 0x200;
-const FLAG_NO_RESOURCE_FORK: u64 = 0x8000;
+const HAS_PLAIN_SIZE: u64 = 0x40000;
 pub(super) const MAX_NAME: usize = 255;
 
 pub(super) fn key(id: u64, kind: u8) -> [u8; 8] {
@@ -183,6 +184,7 @@ impl InodeRecord {
     pub const UID: usize = 72;
     pub const GID: usize = 76;
     const MODE: usize = 80;
+    const PLAIN_SIZE: usize = 84;
 
     pub fn new(id: u64, parent: u64, name: &str, mode: u16, now: u64) -> Result<Self> {
         let mut inode = Self {
@@ -195,7 +197,7 @@ impl InodeRecord {
         for at in [Self::CREATED, Self::MODIFIED, Self::CHANGED, Self::ACCESSED] {
             inode.set(at, now)?;
         }
-        inode.set(Self::INTERNAL, FLAG_NO_RESOURCE_FORK)?;
+        inode.set(Self::INTERNAL, NO_RESOURCE_FORK)?;
         inode.set_mode(mode)?;
         inode.set_name(name);
         Ok(inode)
@@ -254,6 +256,15 @@ impl InodeRecord {
     pub fn set_internal(&mut self, flag: u64, on: bool) -> Result<()> {
         let old = self.get(Self::INTERNAL)?;
         self.set(Self::INTERNAL, if on { old | flag } else { old & !flag })
+    }
+
+    /// Clears everything that marks the file as compressed.
+    pub fn set_plain(&mut self) -> Result<()> {
+        let flags = self.get32(Self::FLAGS)?;
+        self.set32(Self::FLAGS, flags & !COMPRESSED)?;
+        self.set(Self::PLAIN_SIZE, 0)?;
+        self.set_internal(HAS_PLAIN_SIZE | HAS_RESOURCE_FORK, false)?;
+        self.set_internal(NO_RESOURCE_FORK, true)
     }
 
     pub fn name(&self) -> &[u8] {

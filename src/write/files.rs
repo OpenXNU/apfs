@@ -8,7 +8,8 @@ use super::records::{
     EntryRecord, InodeRecord, MAX_NAME, Stream, entry_key, key, named_key, numbered_key,
     sibling_value,
 };
-use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at};
+use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
+use crate::compression::HEADER_XATTR;
 use crate::file::SYMLINK_XATTR;
 use crate::tree::Key;
 use crate::volume::RecordKey;
@@ -26,10 +27,11 @@ const XATTR_OWNED: u16 = 0x4;
 const RESOURCE_FORK: &str = "com.apple.ResourceFork";
 const SECURITY: &str = "com.apple.system.Security";
 const CLONED: u64 = 0x10;
+pub(super) const COMPRESSED: u32 = 0x20;
 const EVER_CLONED: u64 = 0x400;
 const HAS_SECURITY: u64 = 0x40;
-const HAS_RESOURCE_FORK: u64 = 0x4000;
-const NO_RESOURCE_FORK: u64 = 0x8000;
+pub(super) const HAS_RESOURCE_FORK: u64 = 0x4000;
+pub(super) const NO_RESOURCE_FORK: u64 = 0x8000;
 
 pub struct NewFile<'a> {
     /// Permissions and the file type.
@@ -182,13 +184,18 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<u64> {
         self.begin(volume, now, 0)?;
         let entry = self.volume(volume)?.lookup(directory, name)?;
+        self.check_removable(volume, &entry)?;
+        self.run(|fs| fs.remove_entry(volume, directory, &entry, keep))
+    }
+
+    fn check_removable(&self, volume: usize, entry: &DirEntry) -> Result<()> {
         if entry.kind == FileKind::Directory {
             let inode = self.inode_record(volume, entry.inode)?;
             if inode.get32(InodeRecord::LINKS)? != 0 {
                 return Err(Error::NotEmpty);
             }
         }
-        self.run(|fs| fs.remove_entry(volume, directory, &entry, keep))
+        Ok(())
     }
 
     fn remove_entry(
@@ -344,23 +351,36 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Renames without replacing anything, except for a change in the spelling of the same name.
+    /// Renames, and with `replace` first removes what has the new name, keeping its data
+    /// until `reclaim`. Returns the inode that was replaced.
     pub fn rename(
         &mut self,
         volume: usize,
         (from, old): (u64, &str),
         (to, new): (u64, &str),
+        replace: bool,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<u64>> {
         self.begin(volume, now, 0)?;
         let source = self.volume(volume)?.lookup(from, old)?;
         check_name(new)?;
         self.check_directory(volume, to)?;
-        match self.volume(volume)?.lookup(to, new) {
-            Err(Error::NotFound) => {}
+        let target = match self.volume(volume)?.lookup(to, new) {
+            Err(Error::NotFound) => None,
             Err(error) => return Err(error),
-            Ok(found) if from == to && found.name == source.name => {}
+            Ok(found) if from == to && found.name == source.name => None,
+            Ok(found) if replace && found.inode == source.inode => return Ok(None),
+            Ok(found) if replace => Some(found),
             Ok(_) => return Err(Error::Exists),
+        };
+        if let Some(target) = &target {
+            match (source.kind, target.kind) {
+                (FileKind::Directory, FileKind::Directory) => {}
+                (FileKind::Directory, _) => return Err(Error::NotDirectory),
+                (_, FileKind::Directory) => return Err(Error::IsDirectory),
+                _ => {}
+            }
+            self.check_removable(volume, target)?;
         }
         let mut above = to;
         while source.kind == FileKind::Directory && above != ROOT_INODE {
@@ -370,31 +390,46 @@ impl<D: DeviceMut> Filesystem<D> {
             above = self.inode_record(volume, above)?.get(InodeRecord::PARENT)?;
         }
         self.run(|fs| {
-            let mut entry = fs.entry(volume, from, &source.name)?;
-            let key = fs.entry_key(volume, from, &source.name)?;
-            fs.edit_records(volume, &key, Edit::Remove)?;
-            if from != to {
-                entry.added = now;
+            if let Some(target) = &target {
+                let keep = target.kind != FileKind::Directory;
+                fs.remove_entry(volume, to, target, keep)?;
             }
-            fs.put_entry(volume, to, new, &entry)?;
-            if let Some(sibling) = entry.sibling()? {
-                let link = numbered_key(source.inode, RecordKey::SIBLING, sibling);
-                fs.edit_records(volume, &link, Edit::Put(&sibling_value(to, new)))?;
-            }
-            fs.touch_directory(volume, from, if from == to { 0 } else { -1 })?;
-            if from != to {
-                fs.touch_directory(volume, to, 1)?;
-            }
-            let mut inode = fs.inode_record(volume, source.inode)?;
-            let primary =
-                inode.get(InodeRecord::PARENT)? == from && inode.name() == source.name.as_bytes();
-            if primary {
-                inode.set(InodeRecord::PARENT, to)?;
-                inode.set_name(new);
-            }
-            inode.set(InodeRecord::CHANGED, now)?;
-            fs.put_inode(volume, &inode)
+            fs.move_entry(volume, (from, &source), (to, new))?;
+            Ok(target.map(|target| target.inode))
         })
+    }
+
+    fn move_entry(
+        &mut self,
+        volume: usize,
+        (from, source): (u64, &DirEntry),
+        (to, new): (u64, &str),
+    ) -> Result<()> {
+        let now = self.now;
+        let mut entry = self.entry(volume, from, &source.name)?;
+        let key = self.entry_key(volume, from, &source.name)?;
+        self.edit_records(volume, &key, Edit::Remove)?;
+        if from != to {
+            entry.added = now;
+        }
+        self.put_entry(volume, to, new, &entry)?;
+        if let Some(sibling) = entry.sibling()? {
+            let link = numbered_key(source.inode, RecordKey::SIBLING, sibling);
+            self.edit_records(volume, &link, Edit::Put(&sibling_value(to, new)))?;
+        }
+        self.touch_directory(volume, from, if from == to { 0 } else { -1 })?;
+        if from != to {
+            self.touch_directory(volume, to, 1)?;
+        }
+        let mut inode = self.inode_record(volume, source.inode)?;
+        let primary =
+            inode.get(InodeRecord::PARENT)? == from && inode.name() == source.name.as_bytes();
+        if primary {
+            inode.set(InodeRecord::PARENT, to)?;
+            inode.set_name(new);
+        }
+        inode.set(InodeRecord::CHANGED, now)?;
+        self.put_inode(volume, &inode)
     }
 
     pub fn set_attributes(
@@ -462,6 +497,7 @@ impl<D: DeviceMut> Filesystem<D> {
         self.begin(volume, now, blocks)?;
         let mut inode = self.check_file(volume, id)?;
         self.run(|fs| {
+            fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
             fs.write_stream(volume, &mut stream, offset, data)?;
             fs.put_changed_file(volume, &mut inode, &stream)
@@ -520,6 +556,30 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    /// Stores a compressed file as plain data, which it has to be before it can change.
+    fn decompress(&mut self, volume: usize, inode: &mut InodeRecord) -> Result<()> {
+        const STEP: u64 = 1 << 20;
+        if inode.get32(InodeRecord::FLAGS)? & COMPRESSED == 0 {
+            return Ok(());
+        }
+        let source = self.volume(volume)?.inode(inode.id)?;
+        let mut stream = self.file_stream(volume, inode)?;
+        let mut at = 0;
+        while at < source.size {
+            let mut data = zeroed(STEP.min(source.size - at) as usize)?;
+            if self.volume(volume)?.read(&source, at, &mut data)? != data.len() {
+                return Err(Error::Corrupt("compressed file"));
+            }
+            self.write_stream(volume, &mut stream, at, &data)?;
+            at += data.len() as u64;
+        }
+        for name in [HEADER_XATTR, RESOURCE_FORK] {
+            self.drop_xattr(volume, inode.id, name)?;
+        }
+        inode.set_plain()?;
+        self.put_changed_file(volume, inode, &stream)
+    }
+
     fn put_changed_file(
         &mut self,
         volume: usize,
@@ -542,6 +602,7 @@ impl<D: DeviceMut> Filesystem<D> {
         self.begin(volume, now, 0)?;
         let mut inode = self.check_file(volume, id)?;
         self.run(|fs| {
+            fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
             fs.resize_stream(volume, &mut stream, size)?;
             fs.put_changed_file(volume, &mut inode, &stream)

@@ -7,7 +7,7 @@ use super::streams::Reference;
 use super::{Filesystem, MAX_VOLUME_NAME, Owner};
 use crate::block::{ObjectType, PHYSICAL, finish, put_u32, put_u64, u32_at, u64_at};
 use crate::omap::{DELETED, OmapKey};
-use crate::tree::{Key, MAX_DEPTH};
+use crate::tree::Key;
 use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
 
@@ -243,22 +243,19 @@ impl<D: DeviceMut> Filesystem<D> {
 
     fn tree_blocks(&self, target: &Target) -> Result<Vec<u64>> {
         let tree = self.tree(target)?;
-        let root = tree.load(target.root, None)?;
         let mut blocks = alloc::vec![target.root];
-        let mut level = Vec::new();
-        for index in 0..if root.level > 0 { root.count } else { 0 } {
-            level.push(root.child(index)?);
-        }
-        for _ in 0..MAX_DEPTH {
-            blocks.extend(&level);
-            let mut below = Vec::new();
-            for block in level {
-                let node = tree.load(block, Some(&root))?;
-                for index in 0..if node.level > 0 { node.count } else { 0 } {
-                    below.push(node.child(index)?);
+        let mut pending = alloc::vec![tree.load(target.root, None)?];
+        while let Some(node) = pending.pop() {
+            if node.level == 0 {
+                continue;
+            }
+            for index in 0..node.count {
+                let child = node.child(index)?;
+                blocks.push(child);
+                if node.level > 1 {
+                    pending.push(tree.load(child, Some(&node))?);
                 }
             }
-            level = below;
         }
         Ok(blocks)
     }

@@ -37,19 +37,30 @@ struct VolumeState {
     dirty: bool,
 }
 
-/// A container opened for writing. Changes become permanent with `commit`.
 const MAX_VOLUME_NAME: usize = 255;
 
+/// A container opened for writing. Changes become permanent with `commit`.
 pub struct Filesystem<D> {
     container: Container<Overlay<D>>,
     superblock: Vec<u8>,
     map: Vec<u8>,
     volumes: Vec<VolumeState>,
     space: Space,
+    read_only: Option<Error>,
     xid: u64,
     now: u64,
     dirty: bool,
     failed: bool,
+}
+
+fn load_space<D: DeviceMut>(container: &Container<Overlay<D>>, superblock: &[u8]) -> Result<Space> {
+    if u64_at(superblock, 56)? != 0 {
+        return Err(Error::ReadOnly);
+    }
+    if u64_at(superblock, 1248)? != 0 {
+        return Err(Error::Unsupported("container that is being resized"));
+    }
+    Space::load(container, superblock)
 }
 
 impl<D: DeviceMut> Filesystem<D> {
@@ -57,12 +68,6 @@ impl<D: DeviceMut> Filesystem<D> {
         let mut container = Container::open(Overlay::new(device))?;
         container.device.set_block_size(container.block_size);
         let superblock = container.latest_superblock()?;
-        if u64_at(&superblock, 56)? != 0 {
-            return Err(Error::ReadOnly);
-        }
-        if u64_at(&superblock, 1248)? != 0 {
-            return Err(Error::Unsupported("container that is being resized"));
-        }
         let map = container.read_object(u64_at(&superblock, 160)?, ObjectType::Omap)?;
         let mut volumes = Vec::new();
         for oid in container.volumes.iter().copied() {
@@ -77,7 +82,10 @@ impl<D: DeviceMut> Filesystem<D> {
                 dirty: false,
             });
         }
-        let space = Space::load(&container, &superblock)?;
+        let (space, read_only) = match load_space(&container, &superblock) {
+            Ok(space) => (space, None),
+            Err(error) => (Space::default(), Some(error)),
+        };
         let xid = u64_at(&superblock, 96)?;
         container.xid = xid;
         Ok(Self {
@@ -86,6 +94,7 @@ impl<D: DeviceMut> Filesystem<D> {
             map,
             volumes,
             space,
+            read_only,
             xid,
             now: 0,
             dirty: false,
@@ -101,6 +110,15 @@ impl<D: DeviceMut> Filesystem<D> {
         let state = self.volumes.get(index).ok_or(Error::NotFound)?;
         let map_root = u64_at(&state.map, 48)?;
         Volume::parse(&self.container, &state.data, self.xid, Some(map_root))
+    }
+
+    /// Why the container cannot be changed, if it cannot.
+    pub fn read_only(&self) -> Option<Error> {
+        self.read_only
+    }
+
+    pub fn set_read_only(&mut self) {
+        self.read_only = Some(Error::ReadOnly);
     }
 
     pub fn free_blocks(&self) -> u64 {
@@ -119,6 +137,9 @@ impl<D: DeviceMut> Filesystem<D> {
     fn begin_container(&mut self, now: u64, blocks: u64) -> Result<()> {
         if self.failed {
             return Err(Error::Failed);
+        }
+        if let Some(error) = self.read_only {
+            return Err(error);
         }
         if self.space.available() < blocks + RESERVED_BLOCKS {
             return Err(Error::NoSpace);
@@ -153,7 +174,10 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(state)
     }
 
-    fn check_writable(&self, volume: usize) -> Result<()> {
+    pub fn check_writable(&self, volume: usize) -> Result<()> {
+        if let Some(error) = self.read_only {
+            return Err(error);
+        }
         let volume = self.volume(volume)?;
         volume.check_supported()?;
         if volume.is_sealed() || !volume.is_write_supported() {
@@ -292,6 +316,9 @@ impl<D: DeviceMut> Filesystem<D> {
 
     /// Commits and copies the superblock to the start of the container.
     pub fn close(&mut self) -> Result<()> {
+        if self.read_only.is_some() {
+            return Ok(());
+        }
         self.commit()?;
         let device = self.container.device.device();
         device.write_at(0, &self.superblock)?;
