@@ -30,6 +30,7 @@ const CLONED: u64 = 0x10;
 pub(super) const COMPRESSED: u32 = 0x20;
 const EVER_CLONED: u64 = 0x400;
 const HAS_SECURITY: u64 = 0x40;
+const HAS_FINDER_INFO: u64 = 0x100;
 pub(super) const HAS_RESOURCE_FORK: u64 = 0x4000;
 pub(super) const NO_RESOURCE_FORK: u64 = 0x8000;
 
@@ -783,6 +784,7 @@ impl<D: DeviceMut> Filesystem<D> {
                 inode.set_internal(NO_RESOURCE_FORK, !set)?;
             }
             SECURITY => inode.set_internal(HAS_SECURITY, set)?,
+            "com.apple.FinderInfo" => inode.set_internal(HAS_FINDER_INFO, set)?,
             _ => {}
         }
         self.put_inode(volume, &inode)

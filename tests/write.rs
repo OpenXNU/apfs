@@ -1615,3 +1615,19 @@ fn attributes_can_be_written_in_parts() {
     fs.close().unwrap();
     image.check(&disk, "attribute removed");
 }
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn finder_info_is_marked() {
+    let (image, disk) = Image::new("finder", 64, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "file", &file(0o100644), NOW).unwrap();
+    let name = "com.apple.FinderInfo";
+    fs.set_xattr(0, id, name, &[1; 32], NOW).unwrap();
+    fs.clone_file(0, id, 2, "copy", NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "finder info");
+    fs.remove_xattr(0, id, name, NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "finder info removed");
+}
