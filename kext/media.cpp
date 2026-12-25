@@ -5,6 +5,8 @@
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/storage/IOPartitionScheme.h>
 #include <sys/errno.h>
+#include <sys/param.h>
+#include <sys/sysctl.h>
 #include <sys/types.h>
 #include <uuid/uuid.h>
 
@@ -13,8 +15,11 @@
 #define CONTAINER_GUID "EF57347C-0000-11AA-AA11-00306543ECAC"
 #define VOLUME_GUID "41504653-0000-11AA-AA11-00306543ECAC"
 #define PARTITION_ID "Partition ID"
-#define BLOCK 4096
-#define CACHE_BLOCKS 4096
+#define CHUNK (32 * 1024ull)
+#define WAYS 4
+#define CACHE_SHARE 32
+#define CACHE_MIN (16ull << 20)
+#define CACHE_MAX (256ull << 20)
 #define COMMIT_SECONDS 5
 
 enum {
@@ -82,8 +87,9 @@ struct collected {
 	size_t used;
 };
 
-struct cached_block {
+struct cached_chunk {
 	uint64_t offset;
+	uint64_t used;
 	char *data;
 };
 
@@ -91,7 +97,9 @@ struct media_device {
 	struct apfs_device device;
 	IOService *client;
 	IOMedia *media;
-	struct cached_block *cache;
+	struct cached_chunk *cache;
+	uint64_t sets;
+	uint64_t clock;
 };
 
 struct create_request {
@@ -234,38 +242,81 @@ transfer(struct media_device *disk, uint64_t offset, void *buf, size_t len, bool
 	return status == kIOReturnSuccess ? 0 : EIO;
 }
 
-static struct cached_block *
-cached(struct media_device *disk, uint64_t offset)
+/* The chunk at an offset. When it is not cached, `take` gives the longest unused place for it. */
+static struct cached_chunk *
+cached(struct media_device *disk, uint64_t offset, bool take)
 {
-	return disk->cache != NULL ? &disk->cache[offset / BLOCK % CACHE_BLOCKS] : NULL;
+	struct cached_chunk *set = &disk->cache[offset / CHUNK % disk->sets * WAYS];
+	struct cached_chunk *oldest = set;
+	for (struct cached_chunk *chunk = set; chunk < set + WAYS; chunk++) {
+		if (chunk->data != NULL && chunk->offset == offset) {
+			return chunk;
+		}
+		if (chunk->used < oldest->used) {
+			oldest = chunk;
+		}
+	}
+	return take ? oldest : NULL;
 }
 
-/* Keeps single blocks, which are mostly nodes of the trees. */
+static void
+make_cache(struct media_device *disk)
+{
+	uint64_t memory = 0;
+	size_t size = sizeof(memory);
+	if (sysctlbyname("hw.memsize", &memory, &size, NULL, 0) != 0) {
+		memory = 0;
+	}
+	disk->sets = MIN(MAX(memory / CACHE_SHARE, CACHE_MIN), CACHE_MAX) / CHUNK / WAYS;
+	disk->cache = (struct cached_chunk *)IOMalloc(disk->sets * WAYS * sizeof(*disk->cache));
+	if (disk->cache != NULL) {
+		bzero(disk->cache, disk->sets * WAYS * sizeof(*disk->cache));
+	}
+}
+
+static void
+free_cache(struct media_device *disk)
+{
+	if (disk->cache == NULL) {
+		return;
+	}
+	for (uint64_t i = 0; i < disk->sets * WAYS; i++) {
+		if (disk->cache[i].data != NULL) {
+			IOFree(disk->cache[i].data, CHUNK);
+		}
+	}
+	IOFree(disk->cache, disk->sets * WAYS * sizeof(*disk->cache));
+	disk->cache = NULL;
+}
+
+/* Keeps what surrounds small reads, which are mostly nodes of the trees. */
 static int
 read_media(struct apfs_device *device, uint64_t offset, void *buf, size_t len)
 {
 	struct media_device *disk = (struct media_device *)device;
-	uint64_t start = offset - offset % BLOCK;
-	struct cached_block *slot = cached(disk, offset);
-	if (slot == NULL || offset + len > start + BLOCK) {
+	uint64_t start = offset - offset % CHUNK;
+	if (disk->cache == NULL || offset + len > start + CHUNK || start + CHUNK > disk->media->getSize()) {
 		return transfer(disk, offset, buf, len, false);
 	}
-	if (slot->data == NULL) {
-		slot->data = (char *)IOMalloc(BLOCK);
-		slot->offset = UINT64_MAX;
-		if (slot->data == NULL) {
+	struct cached_chunk *chunk = cached(disk, start, true);
+	if (chunk->data == NULL) {
+		chunk->data = (char *)IOMalloc(CHUNK);
+		if (chunk->data == NULL) {
 			return transfer(disk, offset, buf, len, false);
 		}
+		chunk->offset = UINT64_MAX;
 	}
-	if (slot->offset != start) {
-		slot->offset = UINT64_MAX;
-		int error = transfer(disk, start, slot->data, BLOCK, false);
+	if (chunk->offset != start) {
+		chunk->offset = UINT64_MAX;
+		chunk->used = 0;
+		int error = transfer(disk, start, chunk->data, CHUNK, false);
 		if (error) {
 			return error;
 		}
-		slot->offset = start;
+		chunk->offset = start;
 	}
-	memcpy(buf, slot->data + (offset - start), len);
+	chunk->used = ++disk->clock;
+	memcpy(buf, chunk->data + (offset - start), len);
 	return 0;
 }
 
@@ -274,16 +325,19 @@ write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t
 {
 	struct media_device *disk = (struct media_device *)device;
 	int error = transfer(disk, offset, (void *)buf, len, true);
-	for (uint64_t at = offset - offset % BLOCK; at < offset + len; at += BLOCK) {
-		struct cached_block *slot = cached(disk, at);
-		if (slot == NULL || slot->data == NULL || slot->offset != at) {
+	uint64_t end = offset + len;
+	for (uint64_t start = offset - offset % CHUNK; disk->cache != NULL && start < end; start += CHUNK) {
+		struct cached_chunk *chunk = cached(disk, start, false);
+		if (chunk == NULL) {
 			continue;
 		}
-		if (error == 0 && at >= offset && at + BLOCK <= offset + len) {
-			memcpy(slot->data, (const char *)buf + (at - offset), BLOCK);
-		} else {
-			slot->offset = UINT64_MAX;
+		if (error) {
+			chunk->offset = UINT64_MAX;
+			chunk->used = 0;
+			continue;
 		}
+		uint64_t from = MAX(offset, start), to = MIN(end, start + CHUNK);
+		memcpy(chunk->data + (from - start), (const char *)buf + (from - offset), to - from);
 	}
 	return error;
 }
@@ -299,7 +353,7 @@ flush_media(struct apfs_device *device)
 static int
 read_uuid(IOService *client, IOMedia *media, uint8_t *uuid)
 {
-	struct media_device disk = { { read_media, write_media, flush_media }, client, media, NULL };
+	struct media_device disk = { { read_media, write_media, flush_media }, client, media, NULL, 0, 0 };
 	struct apfs_info info;
 	struct apfs_fs *fs;
 	if (!media->open(client, 0, kIOStorageAccessReader)) {
@@ -526,10 +580,7 @@ AppleAPFSContainer::open_container(IOMedia *media)
 	disk.device = { read_media, write_media, flush_media };
 	disk.client = this;
 	disk.media = media;
-	disk.cache = (struct cached_block *)IOMalloc(CACHE_BLOCKS * sizeof(*disk.cache));
-	if (disk.cache != NULL) {
-		bzero(disk.cache, CACHE_BLOCKS * sizeof(*disk.cache));
-	}
+	make_cache(&disk);
 	if (writable && !media->open(this, 0, kIOStorageAccessReaderWriter | kIOStorageAccessSharedLock)) {
 		writable = false;
 	}
@@ -622,14 +673,7 @@ AppleAPFSContainer::stop(IOService *provider)
 void
 AppleAPFSContainer::free()
 {
-	for (unsigned i = 0; disk.cache != NULL && i < CACHE_BLOCKS; i++) {
-		if (disk.cache[i].data != NULL) {
-			IOFree(disk.cache[i].data, BLOCK);
-		}
-	}
-	if (disk.cache != NULL) {
-		IOFree(disk.cache, CACHE_BLOCKS * sizeof(*disk.cache));
-	}
+	free_cache(&disk);
 	if (lock != NULL) {
 		IOLockFree(lock);
 	}
