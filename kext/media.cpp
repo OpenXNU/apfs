@@ -25,6 +25,7 @@ enum {
 
 enum {
 	SELECT_CREATE = 0,
+	SELECT_DELETE = 1,
 	SELECT_SPACE = 8,
 	SELECT_ROLE = 9,
 	SELECT_USER_RECORD = 13,
@@ -38,6 +39,7 @@ enum {
 	SELECT_USERS_SIZE = 55,
 };
 
+#define CREATE_CASE_SENSITIVE 0x8
 #define CRYPTO_PROGRESS 4
 #define RECORD_SECRET 3
 #define RECORD_HINT 4
@@ -163,6 +165,8 @@ public:
 	void handleClose(IOService *client, IOOptionBits options) override;
 	bool publish(uint32_t index);
 	int create(const struct create_request *request, uint32_t *index);
+	int remove(uint32_t index);
+	void set_locked(uint32_t index, bool locked);
 	int role(uint32_t index, uint16_t *role);
 	int find(uint16_t role, const uint8_t *group, uint32_t *index, uint32_t *dev, char *name, size_t size);
 	OSDictionary *copy_space();
@@ -647,6 +651,42 @@ AppleAPFSContainer::volume(uint32_t index)
 }
 
 int
+AppleAPFSContainer::remove(uint32_t index)
+{
+	IOLockLock(lock);
+	AppleAPFSVolume *found = volume(index);
+	int error = found == NULL || shared.fs == NULL ? ENOENT : 0;
+	if (error == 0 && (clients->containsObject(found) || apfs_is_mounted(&shared, index))) {
+		error = EBUSY;
+	}
+	if (error == 0) {
+		error = apfs_delete_volume(shared.fs, index, apfs_now());
+	}
+	if (error == 0) {
+		found->retain();
+		volumes->removeObject(volumes->getNextIndexOfObject(found, 0));
+	}
+	IOLockUnlock(lock);
+	if (error == 0) {
+		found->terminate();
+		found->release();
+	}
+	IOLog("apfs: delete volume %u: error %d\n", index, error);
+	return error;
+}
+
+void
+AppleAPFSContainer::set_locked(uint32_t index, bool locked)
+{
+	IOLockLock(lock);
+	AppleAPFSVolume *found = volume(index);
+	if (found != NULL) {
+		found->setProperty("Locked", locked);
+	}
+	IOLockUnlock(lock);
+}
+
+int
 AppleAPFSContainer::role(uint32_t index, uint16_t *role)
 {
 	IOLockLock(lock);
@@ -738,7 +778,7 @@ AppleAPFSContainer::create(const struct create_request *request, uint32_t *index
 	struct apfs_info info = {};
 
 	info.role = request->role;
-	info.case_insensitive = true;
+	info.case_insensitive = !(request->flags & CREATE_CASE_SENSITIVE);
 	strlcpy(info.name, request->name, sizeof(info.name));
 	memcpy(info.uuid, request->uuid, sizeof(info.uuid));
 	if (memcmp(info.uuid, none, sizeof(none)) == 0) {
@@ -843,6 +883,8 @@ to_return(int error)
 	case EAUTH:
 	case EPERM:
 		return kIOReturnNotPermitted;
+	case EBUSY:
+		return kIOReturnBusy;
 	case EROFS:
 		return kIOReturnNotWritable;
 	case ENOTSUP:
@@ -997,8 +1039,9 @@ AppleAPFSContainer::manage_users(uint32_t selector, IOExternalMethodArguments *a
 			error = apfs_secret_users(shared.fs, index, collect, &all);
 			break;
 		case SELECT_USER_RECORD:
-			error = request.kind != RECORD_HINT ? ENOTSUP :
-			    apfs_secret_hint(shared.fs, index, request.user, collect, &all);
+			error = request.kind == RECORD_HINT ? apfs_secret_hint(shared.fs, index, request.user, collect, &all) :
+			    request.kind == RECORD_SECRET ? apfs_secret_record(shared.fs, index, request.user, collect, &all) :
+			    ENOTSUP;
 			break;
 		case SELECT_REMOVE_USER:
 			error = request.kind == RECORD_HINT ?
@@ -1106,6 +1149,17 @@ AppleAPFSUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		return kIOReturnSuccess;
 	}
 	switch (selector) {
+	case SELECT_DELETE: {
+		uint32_t index;
+		if (!read_request(args, &index)) {
+			return kIOReturnBadArgument;
+		}
+		if (clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
+			return kIOReturnNotPrivileged;
+		}
+		return to_return(container->remove(index));
+	}
+	case SELECT_USER_RECORD:
 	case SELECT_REMOVE_USER:
 		if (clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
 			return kIOReturnNotPrivileged;
@@ -1113,7 +1167,6 @@ AppleAPFSUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 	/* FALLTHROUGH */
 	case SELECT_USERS:
 	case SELECT_USERS_SIZE:
-	case SELECT_USER_RECORD:
 	case SELECT_KEY_STATE:
 		return container->manage_users(selector, args);
 	case SELECT_USER_STATE: {
@@ -1186,6 +1239,12 @@ extern "C" void
 apfs_media_hold(struct apfs_container *shared)
 {
 	((AppleAPFSContainer *)shared->owner)->retain();
+}
+
+extern "C" void
+apfs_media_set_locked(struct apfs_container *shared, uint32_t index, bool locked)
+{
+	((AppleAPFSContainer *)shared->owner)->set_locked(index, locked);
 }
 
 extern "C" int

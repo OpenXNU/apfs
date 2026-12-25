@@ -188,6 +188,10 @@ impl Keybag {
         }
     }
 
+    pub fn record(&self, user: &[u8; 16]) -> Option<&[u8]> {
+        self.find(UNLOCK_RECORDS, user)
+    }
+
     pub fn remove_user(&mut self, user: &[u8; 16]) -> Result<()> {
         if self.find(UNLOCK_RECORDS, user).is_none() {
             return Err(Error::NotFound);
@@ -209,6 +213,14 @@ impl Keybag {
     pub fn set_volume_bag(&mut self, volume: [u8; 16], (block, count): (u64, u64)) {
         let place = [block.to_le_bytes(), count.to_le_bytes()].concat();
         self.set(UNLOCK_RECORDS, volume, place);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn remove_volume(&mut self, volume: &[u8; 16]) {
+        self.entries.retain(|entry| entry.user != *volume);
     }
 
     pub fn set_volume_key(

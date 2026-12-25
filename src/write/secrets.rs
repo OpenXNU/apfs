@@ -34,6 +34,16 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
+    /// Forgets the key of an encrypted volume.
+    pub fn lock(&mut self, volume: usize) -> Result<()> {
+        if self.dirty {
+            self.commit()?;
+        }
+        let oid = self.state(volume)?.oid;
+        self.container.keys.remove(&oid);
+        Ok(())
+    }
+
     /// Whose secret it is. Nothing is unlocked.
     pub fn check_secret(
         &self,
@@ -55,6 +65,12 @@ impl<D: DeviceMut> Filesystem<D> {
 
     pub fn secret_hint(&self, volume: usize, user: &[u8; 16]) -> Result<Option<String>> {
         self.volume_bag(volume)?.hint(user)
+    }
+
+    /// The volume key as it is kept for a user, wrapped with the user's secret.
+    pub fn secret_record(&self, volume: usize, user: &[u8; 16]) -> Result<Vec<u8>> {
+        let bag = self.volume_bag(volume)?;
+        bag.record(user).map(<[u8]>::to_vec).ok_or(Error::NotFound)
     }
 
     /// Gives a user a secret in place of the old one, which `known` has to allow.
@@ -171,6 +187,24 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
+    /// Without its keys nobody can read what is left of an encrypted volume.
+    pub(super) fn drop_key(&mut self, uuid: &[u8; 16]) -> Result<()> {
+        let mut root = self.container_bag()?;
+        if let Ok(place) = root.volume_bag(uuid) {
+            self.retire_bag(place)?;
+        }
+        root.remove_volume(uuid);
+        if !root.is_empty() {
+            return self.store_root_bag(&root);
+        }
+        let old = core::mem::take(&mut self.container.keybag);
+        self.retire_bag(old)?;
+        put_u64(&mut self.superblock, KEYBAG, 0)?;
+        put_u64(&mut self.superblock, KEYBAG + 8, 0)?;
+        let flags = u64_at(&self.superblock, CONTAINER_FLAGS)? & !SOFTWARE_ENCRYPTION;
+        put_u64(&mut self.superblock, CONTAINER_FLAGS, flags)
+    }
+
     fn store_root_bag(&mut self, bag: &Keybag) -> Result<()> {
         let (block, count) = self.store_bag(bag, self.container.keybag)?;
         self.container.keybag = (block, count);
@@ -184,12 +218,16 @@ impl<D: DeviceMut> Filesystem<D> {
         let data = bag.encode(run.0, size, self.xid)?;
         self.container.device.put(run.0, data);
         if old.0 != 0 {
-            if !self.space.is_fresh(old.0) {
-                self.stale.push(old);
-            }
-            self.free(Owner::Container, old)?;
+            self.retire_bag(old)?;
         }
         Ok(run)
+    }
+
+    fn retire_bag(&mut self, old: Run) -> Result<()> {
+        if !self.space.is_fresh(old.0) {
+            self.stale.push(old);
+        }
+        self.free(Owner::Container, old)
     }
 
     /// An old password could still open the volume with an old keybag.

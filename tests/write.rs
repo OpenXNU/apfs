@@ -910,6 +910,73 @@ fn without_encryption(disk: &RefCell<Vec<u8>>, volume_key: &[u8]) -> RefCell<Vec
     RefCell::new(data)
 }
 
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn volumes_can_be_deleted() {
+    let (image, disk) = Image::new("delete", 600, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let old = digest(&fs.volume(0).unwrap());
+    let free = {
+        fs.commit().unwrap();
+        fs.free_blocks()
+    };
+    for round in 0..3_u8 {
+        let new = NewVolume {
+            name: "Short",
+            role: 0,
+            uuid: [round + 1; 16],
+            group: [0; 16],
+            case_sensitive: round == 2,
+            secret: (round == 1).then(|| NewSecret {
+                secret: b"password",
+                user: [2; 16],
+                random: |buf| buf.fill(7),
+            }),
+        };
+        let index = fs.create_volume(&new, NOW).unwrap();
+        let dir = fs
+            .create(index, 2, "directory", &file(0o040755), NOW)
+            .unwrap();
+        for step in 0..300_u64 {
+            let id = fs.create(index, dir, &format!("file {step}"), &file(0o100644), NOW);
+            let data = vec![step as u8; (step as usize * 37) % 9000];
+            fs.write(index, id.unwrap(), step * 100, &data, NOW)
+                .unwrap();
+            if step % 100 == 50 {
+                fs.create_snapshot(index, &format!("snapshot {step}"), NOW)
+                    .unwrap();
+            }
+            if step % 3 == 0 {
+                fs.remove(index, dir, &format!("file {}", step / 2), false, NOW)
+                    .ok();
+            }
+        }
+        if round == 1 {
+            fs.lock(index).unwrap();
+            assert_eq!(
+                fs.volume(index).unwrap().check_supported(),
+                Err(Error::Locked)
+            );
+        } else {
+            fs.close().unwrap();
+            image.check(&disk, "before a volume is deleted");
+        }
+        fs.delete_volume(index, NOW).unwrap();
+        assert!(matches!(fs.volume(index), Err(Error::NotFound)));
+        fs.close().unwrap();
+        image.check(&disk, "after a volume is deleted");
+        assert_eq!(digest(&fs.volume(0).unwrap()), old);
+        let left = free.abs_diff(fs.free_blocks());
+        assert!(left <= 4, "{left} blocks are lost");
+    }
+    let id = fs
+        .create(0, 2, "still works", &file(0o100644), NOW)
+        .unwrap();
+    fs.write(0, id, 0, &[1; 5000], NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "after the last change");
+}
+
 /// `FRESH_IMAGE` is what `newfs_apfs -C` leaves on an empty disk.
 #[test]
 #[ignore = "needs FRESH_IMAGE and APFSCK"]

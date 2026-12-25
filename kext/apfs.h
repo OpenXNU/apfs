@@ -121,6 +121,10 @@ int apfs_remove_secret(struct apfs_fs *fs, uint32_t index, const uint8_t *user, 
 int apfs_secret_users(const struct apfs_fs *fs, uint32_t index, apfs_name_fn *callback, void *context);
 int apfs_secret_hint(const struct apfs_fs *fs, uint32_t index, const uint8_t *user, apfs_name_fn *callback,
     void *context);
+int apfs_secret_record(const struct apfs_fs *fs, uint32_t index, const uint8_t *user, apfs_name_fn *callback,
+    void *context);
+int apfs_lock(struct apfs_fs *fs, uint32_t index);
+int apfs_delete_volume(struct apfs_fs *fs, uint32_t index, uint64_t now);
 int apfs_set_secret_hint(struct apfs_fs *fs, uint32_t index, const uint8_t *user, const char *hint, size_t len,
     uint64_t now);
 
@@ -182,6 +186,8 @@ uint64_t apfs_now(void);
 /* The container that a volume's device belongs to, kept until it is released. */
 struct apfs_container *apfs_media_retain(uint32_t dev, uint32_t *index);
 void apfs_media_hold(struct apfs_container *container);
+void apfs_media_set_locked(struct apfs_container *container, uint32_t index, bool locked);
+bool apfs_is_mounted(const struct apfs_container *container, uint32_t index);
 void apfs_media_release(struct apfs_container *container);
 /* The volume with a role. System and data volumes have to be in the group, unless it is zero. */
 int apfs_media_find(struct apfs_container *container, uint16_t role, const uint8_t group[16], uint32_t *index,

@@ -1,3 +1,4 @@
+mod delete;
 mod edit;
 mod files;
 mod node;
@@ -32,6 +33,7 @@ enum Owner {
     Volume(usize),
 }
 
+/// The number of a deleted volume is 0.
 struct VolumeState {
     oid: u64,
     data: Vec<u8>,
@@ -112,7 +114,7 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn volume(&self, index: usize) -> Result<Volume<'_, Overlay<D>>> {
-        let state = self.volumes.get(index).ok_or(Error::NotFound)?;
+        let state = self.state(index)?;
         let map_root = u64_at(&state.map, 48)?;
         Volume::parse(
             &self.container,
@@ -184,7 +186,8 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     fn state(&self, volume: usize) -> Result<&VolumeState> {
-        self.volumes.get(volume).ok_or(Error::NotFound)
+        let state = self.volumes.get(volume);
+        state.filter(|state| state.oid != 0).ok_or(Error::NotFound)
     }
 
     fn state_mut(&mut self, volume: usize) -> Result<&mut VolumeState> {
@@ -306,7 +309,7 @@ impl<D: DeviceMut> Filesystem<D> {
     fn write_transaction(&mut self) -> Result<()> {
         let xid = self.xid;
         for index in 0..self.volumes.len() {
-            if self.state(index)?.dirty {
+            if self.volumes.get(index).is_some_and(|state| state.dirty) {
                 self.write_volume(index)?;
             }
         }

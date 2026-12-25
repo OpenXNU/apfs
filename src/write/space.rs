@@ -406,6 +406,11 @@ impl Space {
         Ok(())
     }
 
+    /// Blocks that were freed before a transaction can be used again.
+    pub fn drain<D: Device>(&mut self, container: &Container<D>, xid: u64) -> Result<()> {
+        self.release(container, xid.saturating_sub(1)).map(|_| ())
+    }
+
     fn release<D: Device>(&mut self, container: &Container<D>, last: u64) -> Result<bool> {
         let mut any = false;
         while let Some(run) = self.queue.take(last) {

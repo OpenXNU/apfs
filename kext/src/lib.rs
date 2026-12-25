@@ -436,6 +436,32 @@ pub unsafe extern "C" fn apfs_secret_hint(
 }
 
 /// # Safety
+/// `context` has to be what the callback expects.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_secret_record(
+    fs: &Fs,
+    index: u32,
+    user: &[u8; 16],
+    callback: NameCallback,
+    context: *mut c_void,
+) -> c_int {
+    let record = fs.secret_record(index as usize, user).map_err(errno);
+    status(record.map(|record| {
+        unsafe { callback(context, record.as_ptr(), record.len()) };
+    }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_lock(fs: &mut Fs, index: u32) -> c_int {
+    status(fs.lock(index as usize).map_err(errno))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_delete_volume(fs: &mut Fs, index: u32, now: u64) -> c_int {
+    status(fs.delete_volume(index as usize, now).map_err(errno))
+}
+
+/// # Safety
 /// `hint` must be readable for `len` bytes. An empty hint removes the old one.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_set_secret_hint(

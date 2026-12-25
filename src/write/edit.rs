@@ -455,7 +455,7 @@ impl<D: DeviceMut> Filesystem<D> {
         put_u64(map, 48, root)
     }
 
-    fn current_mapping(&self, owner: Owner, oid: u64) -> Result<Option<Mapping>> {
+    pub(super) fn current_mapping(&self, owner: Owner, oid: u64) -> Result<Option<Mapping>> {
         omap::lookup(&self.container, self.object_map(owner)?.root, oid, self.xid)
     }
 

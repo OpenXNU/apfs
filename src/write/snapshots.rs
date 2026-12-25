@@ -72,7 +72,7 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(xid)
     }
 
-    fn snapshot_tree(&self, volume: usize) -> Result<Target> {
+    pub(super) fn snapshot_tree(&self, volume: usize) -> Result<Target> {
         Ok(Target {
             root: u64_at(&self.state(volume)?.data, 152)?,
             physical: true,
@@ -82,7 +82,7 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    fn snapshot_versions(&self, volume: usize) -> Result<Target> {
+    pub(super) fn snapshot_versions(&self, volume: usize) -> Result<Target> {
         Ok(Target {
             root: u64_at(&self.state(volume)?.map, 56)?,
             physical: true,
@@ -328,7 +328,7 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    fn snapshot_references(&self, volume: usize, xid: u64) -> Result<(Target, Vec<u8>)> {
+    pub(super) fn snapshot_references(&self, volume: usize, xid: u64) -> Result<(Target, Vec<u8>)> {
         let info = self.find(&self.snapshot_tree(volume)?, &key(xid, RecordKey::SNAPSHOT))?;
         let info = info.ok_or(Error::Corrupt("snapshot"))?;
         let target = Target {
@@ -371,7 +371,7 @@ impl<D: DeviceMut> Filesystem<D> {
         }
     }
 
-    fn tree_blocks(&self, target: &Target) -> Result<Vec<u64>> {
+    pub(super) fn tree_blocks(&self, target: &Target) -> Result<Vec<u64>> {
         let tree = self.tree(target)?;
         let mut blocks = alloc::vec![target.root];
         let mut pending = alloc::vec![tree.load(target.root, None)?];

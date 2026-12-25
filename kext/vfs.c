@@ -2196,6 +2196,33 @@ open_device(struct volume *volume, vfs_context_t context)
 	return 0;
 }
 
+bool
+apfs_is_mounted(const struct apfs_container *container, uint32_t index)
+{
+	lck_mtx_lock(nodes_lock);
+	struct volume *volume = volumes;
+	while (volume != NULL && (volume->container != container || volume->target.index != index)) {
+		volume = volume->next;
+	}
+	lck_mtx_unlock(nodes_lock);
+	return volume != NULL;
+}
+
+/* The last mount takes the key of an encrypted volume with it. */
+static void
+lock_volume(struct volume *volume)
+{
+	if (!volume->info.encrypted || volume->container == &volume->own ||
+	    apfs_is_mounted(volume->container, volume->target.index)) {
+		return;
+	}
+	struct apfs_fs *fs = enter(volume);
+	int error = leave(volume, apfs_lock(fs, volume->target.index));
+	if (error == 0) {
+		apfs_media_set_locked(volume->container, volume->target.index, true);
+	}
+}
+
 static void
 close_volume(struct volume *volume)
 {
@@ -2246,6 +2273,9 @@ unlock_volume(struct volume *volume, user_addr_t data)
 	if (error == 0) {
 		struct apfs_fs *fs = enter(volume);
 		error = leave(volume, apfs_unlock(fs, volume->target.index, secret, (size_t)args.len));
+		if (error == 0 && volume->container != &volume->own) {
+			apfs_media_set_locked(volume->container, volume->target.index, false);
+		}
 	}
 	memset_s(secret, sizeof(secret), 0, sizeof(secret));
 	return error;
@@ -2487,6 +2517,7 @@ fs_unmount(mount_t mp, int flags, __unused vfs_context_t context)
 		goto busy;
 	}
 	vfs_setfsprivate(mp, NULL);
+	lock_volume(volume);
 	close_volume(volume);
 	return 0;
 busy:
