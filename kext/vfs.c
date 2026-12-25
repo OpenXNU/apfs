@@ -10,10 +10,12 @@
 #include <sys/errno.h>
 #include <sys/mount.h>
 #include <sys/fcntl.h>
+#include <sys/fsctl.h>
 #include <sys/kauth.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/ubc.h>
 #include <sys/uio.h>
@@ -23,6 +25,7 @@
 #include <sys/xattr.h>
 #include <miscfs/fifofs/fifo.h>
 #include <IOKit/IOLib.h>
+#include <libkern/OSAtomic.h>
 
 #include "apfs.h"
 
@@ -37,6 +40,7 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define FIRMLINK_FLAG 0x00800000
 #define META_SIZE 4096
 #define CHUNK_SIZE (64 * 1024)
+#define MAX_AHEAD (1024 * 1024)
 #define HASH_SIZE 1024
 #define DOT_ENTRIES 2
 #define WRITE_SIZE (256 * 1024)
@@ -44,6 +48,16 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define MAX_XATTR (64 * 1024 * 1024)
 #define MAX_SECRET 512
 #define LIST_SIZE (32 * 1024)
+
+/* Limits of the free blocks, numbered like those of HFS. */
+#define IOC_SET_VERY_LOW _IOW('h', 20, uint32_t)
+#define IOC_SET_LOW _IOW('h', 21, uint32_t)
+#define IOC_SET_DESIRED _IOW('h', 22, uint32_t)
+#define IOC_GET_VERY_LOW _IOR('h', 27, uint32_t)
+#define IOC_GET_LOW _IOR('h', 28, uint32_t)
+#define IOC_GET_DESIRED _IOR('h', 29, uint32_t)
+#define IOC_SET_NEAR_LOW _IOW('J', 17, uint32_t)
+#define IOC_GET_NEAR_LOW _IOR('J', 18, uint32_t)
 
 /* What libignition, launchd and others pass to ask for the device of a volume. */
 struct role_request {
@@ -53,6 +67,8 @@ struct role_request {
 };
 
 #define IOC_GET_DEV_BY_ROLE _IOWR('J', 80, struct role_request)
+
+enum limit { VERY_LOW, LOW, NEAR_LOW, DESIRED, LIMITS };
 
 struct volume {
 	struct volume *next;
@@ -66,6 +82,8 @@ struct volume {
 	uint32_t device_block;
 	uint32_t fsid;
 	bool writable;
+	uint32_t limits[LIMITS];
+	volatile uint32_t conditions;
 };
 
 struct node {
@@ -1924,6 +1942,67 @@ device_by_role(struct volume *volume, struct role_request *request)
 	return error;
 }
 
+static int update_info(struct volume *volume);
+
+/* Tells who watches the volume when it becomes full, and when there is enough space again. */
+static void
+check_space(struct volume *volume)
+{
+	uint64_t free = volume->info.free;
+	uint32_t old = volume->conditions;
+	uint32_t now = free < volume->limits[VERY_LOW] ? old | VQ_VERYLOWDISK : old & ~VQ_VERYLOWDISK;
+	if (free < volume->limits[LOW]) {
+		now |= VQ_LOWDISK;
+	}
+	if (free < volume->limits[NEAR_LOW]) {
+		now |= VQ_NEARLOWDISK;
+	}
+	if (free >= MAX(volume->limits[DESIRED], volume->limits[LOW])) {
+		now = 0;
+	}
+	if (!volume->writable || now == old || !OSCompareAndSwap(old, now, &volume->conditions)) {
+		return;
+	}
+	uint32_t event = now & ~old;
+	fsid_t fsid = vfs_statfs(volume->mount)->f_fsid;
+	vfs_event_signal(&fsid, event != 0 ? event : now != 0 ? VQ_UPDATE : VQ_UPDATE | VQ_DESIRED_DISK, 0);
+}
+
+static int
+set_limit(struct volume *volume, enum limit limit, const void *data, vfs_context_t context)
+{
+	if (!vfs_context_issuser(context)) {
+		return EPERM;
+	}
+	volume->limits[limit] = *(const uint32_t *)data;
+	int error = update_info(volume);
+	if (error == 0) {
+		check_space(volume);
+	}
+	return error;
+}
+
+static int
+read_ahead(struct node *node, const struct radvisory *range)
+{
+	uint64_t start = (uint64_t)range->ra_offset - (uint64_t)range->ra_offset % CHUNK_SIZE;
+	int error = 0;
+	if (!vnode_isreg(node->vp)) {
+		return EINVAL;
+	}
+	lck_rw_lock_shared(node->lock);
+	uint64_t size = node->attributes.size;
+	if ((uint64_t)range->ra_offset < size) {
+		uint64_t end = MIN((uint64_t)range->ra_offset + (uint64_t)range->ra_count, size);
+		end = MIN(end, start + MAX_AHEAD);
+		for (; start < end && error == 0; start += CHUNK_SIZE) {
+			error = fill_cache(node->vp, start, (uint32_t)round_page_64(MIN(CHUNK_SIZE, size - start)));
+		}
+	}
+	lck_rw_unlock_shared(node->lock);
+	return error;
+}
+
 static int
 op_ioctl(struct vnop_ioctl_args *ap)
 {
@@ -1934,6 +2013,31 @@ op_ioctl(struct vnop_ioctl_args *ap)
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
 		return commit(node->volume, false);
+	case F_RDADVISE:
+		return read_ahead(node, (const struct radvisory *)ap->a_data);
+	case FSIOC_GET_GRAFT_INFO:
+		bzero(ap->a_data, offsetof(fsioc_get_graft_info_t, ggi_buffer));
+		return 0;
+	case IOC_SET_VERY_LOW:
+		return set_limit(node->volume, VERY_LOW, ap->a_data, ap->a_context);
+	case IOC_SET_LOW:
+		return set_limit(node->volume, LOW, ap->a_data, ap->a_context);
+	case IOC_SET_NEAR_LOW:
+		return set_limit(node->volume, NEAR_LOW, ap->a_data, ap->a_context);
+	case IOC_SET_DESIRED:
+		return set_limit(node->volume, DESIRED, ap->a_data, ap->a_context);
+	case IOC_GET_VERY_LOW:
+		*(uint32_t *)ap->a_data = node->volume->limits[VERY_LOW];
+		return 0;
+	case IOC_GET_LOW:
+		*(uint32_t *)ap->a_data = node->volume->limits[LOW];
+		return 0;
+	case IOC_GET_NEAR_LOW:
+		*(uint32_t *)ap->a_data = node->volume->limits[NEAR_LOW];
+		return 0;
+	case IOC_GET_DESIRED:
+		*(uint32_t *)ap->a_data = node->volume->limits[DESIRED];
+		return 0;
 	default:
 		printf("apfs: unsupported ioctl 0x%lx\n", (unsigned long)ap->a_command);
 		return ENOTTY;
@@ -2552,7 +2656,9 @@ fs_getattr(mount_t mp, struct vfs_attr *fa, __unused vfs_context_t context)
 	struct volume *volume = vfs_fsprivate(mp);
 	struct apfs_info *info = &volume->info;
 
-	update_info(volume);
+	if (update_info(volume) == 0) {
+		check_space(volume);
+	}
 	VFSATTR_RETURN(fa, f_objcount, info->files + info->directories);
 	VFSATTR_RETURN(fa, f_filecount, info->files);
 	VFSATTR_RETURN(fa, f_dircount, info->directories);
@@ -2612,13 +2718,41 @@ fs_sync(mount_t mp, __unused int wait, __unused vfs_context_t context)
 		return 0;
 	}
 	vnode_iterate(mp, 0, push_vnode, NULL);
-	return commit(volume, false);
+	int error = commit(volume, false);
+	if (error == 0 && update_info(volume) == 0) {
+		check_space(volume);
+	}
+	return error;
 }
 
 static int
 fs_init(__unused struct vfsconf *config)
 {
 	return 0;
+}
+
+static int
+fs_sysctl(int *name, __unused u_int count, user_addr_t old, __unused size_t *old_size, __unused user_addr_t new,
+    __unused size_t new_size, vfs_context_t context)
+{
+	struct sysctl_req *request = (struct sysctl_req *)old;
+	union union_vfsidctl id;
+	struct vfsquery query = {0};
+
+	if (name[0] != VFS_CTL_QUERY || request == NULL) {
+		return ENOTSUP;
+	}
+	bool wide = proc_is64bit(vfs_context_proc(context));
+	int error = SYSCTL_IN(request, &id, wide ? sizeof(id.vc64) : sizeof(id.vc32));
+	if (error) {
+		return error;
+	}
+	mount_t mp = vfs_getvfs(&id.vc32.vc_fsid);
+	if (mp == NULL) {
+		return ENOENT;
+	}
+	query.vq_flags = ((struct volume *)vfs_fsprivate(mp))->conditions;
+	return SYSCTL_OUT(request, &query, sizeof(query));
 }
 
 static struct vfsops fs_ops = {
@@ -2631,6 +2765,7 @@ static struct vfsops fs_ops = {
 	.vfs_vget = fs_vget,
 	.vfs_init = fs_init,
 	.vfs_ioctl = fs_ioctl,
+	.vfs_sysctl = fs_sysctl,
 	.vfs_vget_snapdir = fs_vget_snapdir,
 };
 
