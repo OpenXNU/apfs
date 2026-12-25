@@ -1,6 +1,7 @@
 use alloc::vec::Vec;
 
 use crate::block::{ObjectType, array_at, checksum_valid, has_type, u16_at, u32_at, u64_at};
+use crate::crypto::{Xts, first_unit};
 use crate::omap::{self, Mapping};
 use crate::seal::{Hash, hash};
 use crate::{Container, Device, Error, Result};
@@ -21,15 +22,19 @@ pub(crate) trait Key: Ord + Sized {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Space {
+pub(crate) enum Space<'c> {
     Physical,
-    Virtual { omap_root: u64, xid: u64 },
+    Virtual {
+        omap_root: u64,
+        xid: u64,
+        key: Option<&'c Xts>,
+    },
 }
 
 pub(crate) struct Tree<'c, D> {
     pub container: &'c Container<D>,
     pub root: u64,
-    pub space: Space,
+    pub space: Space<'c>,
 }
 
 impl<D> Clone for Tree<'_, D> {
@@ -244,25 +249,29 @@ impl<'c, D: Device> Tree<'c, D> {
                 xid: 0,
                 block: oid,
                 no_header: false,
+                encrypted: false,
             }),
-            Space::Virtual { omap_root, xid } => omap::lookup(self.container, omap_root, oid, xid)?
-                .ok_or(Error::Corrupt("tree node is not mapped")),
+            Space::Virtual { omap_root, xid, .. } => {
+                omap::lookup(self.container, omap_root, oid, xid)?
+                    .ok_or(Error::Corrupt("tree node is not mapped"))
+            }
         }
     }
 
     pub fn load(&self, oid: u64, parent: Option<&Node>) -> Result<Node> {
         let at = self.locate(oid)?;
-        self.load_at(at.block, at.no_header, parent)
+        self.load_at(&at, parent)
     }
 
-    pub fn load_at(
-        &self,
-        block: u64,
-        mapped_no_header: bool,
-        parent: Option<&Node>,
-    ) -> Result<Node> {
-        let data = self.container.read_block(block)?;
-        let no_header = mapped_no_header || parent.is_some_and(|p| p.shape.no_header);
+    pub fn load_at(&self, at: &Mapping, parent: Option<&Node>) -> Result<Node> {
+        let mut data = self.container.read_block(at.block)?;
+        if at.encrypted {
+            let Space::Virtual { key: Some(key), .. } = self.space else {
+                return Err(Error::Locked);
+            };
+            key.decrypt(first_unit(at.block, self.container.block_size), &mut data)?;
+        }
+        let no_header = at.no_header || parent.is_some_and(|p| p.shape.no_header);
         if !no_header {
             let want = if parent.is_some() {
                 ObjectType::TreeNode

@@ -5,14 +5,19 @@ use super::node::Order;
 use super::records::{Stream, key, numbered_key};
 use super::{Filesystem, Owner};
 use crate::block::{ObjectType, put_u32, put_u64, u32_at, u64_at, zeroed};
+use crate::crypto::{UNIT, first_unit};
 use crate::tree::Key;
 use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
 
 const LENGTH: u64 = u64::MAX >> 8;
+/// The key number of an extent is the tweak of its first block.
+const TWEAK: u64 = 1 << 56;
 const KIND_SHIFT: u32 = 60;
 const NEW: u8 = 1;
 const UPDATE: u8 = 2;
+/// The key number of streams on a volume with a single key.
+const SOFTWARE_KEY: u64 = 4;
 const NO_OWNER: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
@@ -54,6 +59,11 @@ impl Reference {
             owner: u64_at(val, 8)?,
             count: u32_at(val, 16)? as i32,
         })
+    }
+
+    /// The blocks, if they were allocated after the snapshot before this record.
+    pub fn new_blocks(&self) -> Option<(u64, u64)> {
+        (self.kind == NEW).then_some((self.start, self.len))
     }
 
     fn end(&self) -> u64 {
@@ -351,16 +361,19 @@ impl<D: DeviceMut> Filesystem<D> {
         stream: &Stream,
         at: u64,
         run: (u64, u64),
+        crypto: u64,
     ) -> Result<()> {
         let size = u64::from(self.container.block_size);
         let before = match at.checked_sub(1) {
             Some(last) => self.extents(volume, stream.id, last, at)?,
             None => Vec::new(),
         };
+        let encrypted = self.key(Owner::Volume(volume))?.is_some();
         let joined = before.first().filter(|before| {
             before.block != 0
                 && before.start + before.len == at
                 && before.block + before.len / size == run.0
+                && (!encrypted || before.crypto + before.len / size == crypto)
         });
         let extent = match joined {
             Some(before) => Extent {
@@ -370,22 +383,33 @@ impl<D: DeviceMut> Filesystem<D> {
             None => Extent {
                 start: at,
                 len: run.1 * size,
-                flags: 0,
+                flags: if encrypted { TWEAK } else { 0 },
                 block: run.0,
-                crypto: stream.crypto,
+                crypto,
             },
         };
         self.put_extent(volume, stream.id, &extent)?;
         self.add_reference(volume, stream.id, run.0, run.1)
     }
 
-    fn write_blocks(&self, block: u64, data: &[u8]) -> Result<()> {
-        let size = u64::from(self.container.block_size);
-        Ok(self
-            .container
-            .device
-            .device()
-            .write_at(block * size, data)?)
+    /// `crypto` is the tweak of the first block.
+    fn write_blocks(&self, volume: usize, block: u64, crypto: u64, data: &[u8]) -> Result<()> {
+        const AT_ONCE: usize = 1 << 17;
+        let size = self.container.block_size;
+        let device = self.container.device.device();
+        let start = block * u64::from(size);
+        let Some(key) = self.key(Owner::Volume(volume))? else {
+            return Ok(device.write_at(start, data)?);
+        };
+        let mut buf = zeroed(data.len().min(AT_ONCE))?;
+        for (index, part) in data.chunks(AT_ONCE).enumerate() {
+            let done = index * AT_ONCE;
+            let out = buf.get_mut(..part.len()).ok_or(Error::Failed)?;
+            out.copy_from_slice(part);
+            key.encrypt(first_unit(crypto, size) + (done / UNIT) as u64, out)?;
+            device.write_at(start + done as u64, out)?;
+        }
+        Ok(())
     }
 
     /// One block of new content with the old bytes around the written part.
@@ -447,9 +471,12 @@ impl<D: DeviceMut> Filesystem<D> {
                 && extent.start + extent.len >= last
                 && self.space.is_fresh_run(start, (last - first) / size)
         });
-        let reuse = reuse.map(|extent| extent.block + (first - extent.start) / size);
+        let reuse = reuse.map(|extent| {
+            let skip = (first - extent.start) / size;
+            (extent.block + skip, extent.crypto + skip)
+        });
         let reuse = match reuse {
-            Some(block) if self.has_one_user(volume, block, (last - first) / size)? => reuse,
+            Some((block, _)) if self.has_one_user(volume, block, (last - first) / size)? => reuse,
             _ => None,
         };
         if reuse.is_none() {
@@ -458,17 +485,22 @@ impl<D: DeviceMut> Filesystem<D> {
         let mut at = first;
         while at < last {
             let want = (last - at) / size;
-            let run = match reuse {
-                Some(block) => (block, want),
-                None => self.allocate(Owner::Volume(volume), want)?,
+            let (run, crypto) = match reuse {
+                Some((block, crypto)) => ((block, want), crypto),
+                None => {
+                    let run = self.allocate(Owner::Volume(volume), want)?;
+                    let encrypted = self.key(Owner::Volume(volume))?.is_some();
+                    (run, if encrypted { run.0 } else { 0 })
+                }
             };
             let mut step = at;
             let stop = at + run.1 * size;
             while step < stop {
-                let block = run.0 + (step - at) / size;
+                let skip = (step - at) / size;
+                let (block, crypto) = (run.0 + skip, crypto + skip);
                 let edge = edges.iter().flatten().find(|(edge, _)| *edge == step);
                 if let Some((_, edge)) = edge {
-                    self.write_blocks(block, edge)?;
+                    self.write_blocks(volume, block, crypto, edge)?;
                     step += size;
                     continue;
                 }
@@ -482,11 +514,11 @@ impl<D: DeviceMut> Filesystem<D> {
                     stop
                 };
                 let part = data.get((step - offset) as usize..(to - offset) as usize);
-                self.write_blocks(block, part.ok_or(Error::Failed)?)?;
+                self.write_blocks(volume, block, crypto, part.ok_or(Error::Failed)?)?;
                 step = to;
             }
             if reuse.is_none() {
-                self.add_extent(volume, stream, at, run)?;
+                self.add_extent(volume, stream, at, run, crypto)?;
             }
             at = stop;
         }
@@ -581,8 +613,14 @@ impl<D: DeviceMut> Filesystem<D> {
     pub(super) fn create_stream(&mut self, volume: usize, id: u64) -> Result<Stream> {
         let count = 1u32.to_le_bytes();
         self.edit_records(volume, &key(id, RecordKey::STREAM), Edit::Insert(&count))?;
+        self.empty_stream(volume, id)
+    }
+
+    pub(super) fn empty_stream(&self, volume: usize, id: u64) -> Result<Stream> {
+        let encrypted = self.key(Owner::Volume(volume))?.is_some();
         Ok(Stream {
             id,
+            crypto: if encrypted { SOFTWARE_KEY } else { 0 },
             ..Stream::default()
         })
     }

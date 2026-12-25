@@ -7,6 +7,7 @@ use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use apfs::{
     Attributes, Container, Device, DeviceMut, DirEntry, Error, FileKind, Filesystem, NewFile,
     NewVolume, ReadError, Volume, WriteError,
@@ -142,7 +143,11 @@ fn small_changes_stay_consistent() {
         link: Some("dir/file"),
         ..file(0o120755)
     };
-    fs.create(0, 2, "link", &link, NOW).unwrap();
+    let made = fs.create(0, 2, "link", &link, NOW).unwrap();
+    let copy = fs.clone_file(0, made, 2, "link copy", NOW).unwrap();
+    assert_eq!(fs.volume(0).unwrap().read_link(copy).unwrap(), "dir/file");
+    step(&mut fs, "cloned link");
+    fs.remove(0, 2, "link copy", false, NOW).unwrap();
     fs.create(0, 2, "fifo", &file(0o010644), NOW).unwrap();
     let device = NewFile {
         device: 0x0300_0005,
@@ -480,7 +485,21 @@ fn random_changes_between_snapshots() {
         for _ in 0..40 {
             run.step(&mut fs, 0);
         }
-        if kept.len() < 2 || (kept.len() < 7 && run.random.below(2) == 0) {
+        if round % 5 == 4 {
+            let index = run.random.below(kept.len() as u64) as usize;
+            kept.truncate(index + 1);
+            fs.request_revert(0, &kept[index].0, NOW).unwrap();
+            assert!(read_volume(&fs.volume(0).unwrap()) == run.model);
+            assert_eq!(fs.finish_revert(0, NOW), Ok(true));
+            assert_eq!(fs.finish_revert(0, NOW), Ok(false));
+            run.model = kept[index].1.clone();
+            let ids = run.model.names.values();
+            run.directories = ids
+                .filter(|id| !run.model.files.contains_key(id))
+                .copied()
+                .chain([2])
+                .collect();
+        } else if kept.len() < 2 || (kept.len() < 7 && run.random.below(2) == 0) {
             let name = format!("snapshot {round}");
             fs.create_snapshot(0, &name, NOW).unwrap();
             kept.push((name, run.model.clone()));
@@ -691,6 +710,275 @@ fn digest<D: Device>(volume: &Volume<'_, D>) -> BTreeMap<(u64, String), u64> {
         found.insert((directory, entry.name), hasher.finish());
     });
     found
+}
+
+fn word(data: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(data[at..at + 8].try_into().unwrap())
+}
+
+fn half(data: &[u8], at: usize) -> usize {
+    usize::from(u16::from_le_bytes([data[at], data[at + 1]]))
+}
+
+fn checksum(block: &[u8]) -> u64 {
+    const MOD: u64 = 0xffff_ffff;
+    let (mut lo, mut hi) = (0, 0);
+    for part in block[8..].chunks(4) {
+        lo = (lo + u64::from(u32::from_le_bytes(part.try_into().unwrap()))) % MOD;
+        hi = (hi + lo) % MOD;
+    }
+    let first = MOD - (lo + hi) % MOD;
+    (MOD - (lo + first) % MOD) << 32 | first
+}
+
+fn seal(block: &mut [u8]) {
+    let sum = checksum(block);
+    block[..8].copy_from_slice(&sum.to_le_bytes());
+}
+
+fn is_node(block: &[u8], subtype: u8) -> bool {
+    matches!(block[24], 2 | 3) && block[28] == subtype && word(block, 0) == checksum(block)
+}
+
+/// Where the keys and values of a node are.
+fn node_records(node: &[u8]) -> Vec<(usize, usize)> {
+    let flags = half(node, 32);
+    let table = 56 + half(node, 40);
+    let keys = table + half(node, 42);
+    let end = node.len() - if flags & 1 != 0 { 40 } else { 0 };
+    let count = u32::from_le_bytes(node[36..40].try_into().unwrap()) as usize;
+    (0..count)
+        .map(|index| match flags & 4 {
+            0 => (
+                half(node, table + index * 8),
+                half(node, table + index * 8 + 4),
+            ),
+            _ => (
+                half(node, table + index * 4),
+                half(node, table + index * 4 + 2),
+            ),
+        })
+        .map(|(key, val)| (keys + key, end - val))
+        .collect()
+}
+
+/// The volume key of the test image, found with another program.
+const TEST_KEY: [u8; 32] = [
+    0xce, 0x58, 0x7f, 0xcc, 0x04, 0x60, 0x32, 0xbc, 0xd7, 0x33, 0x6a, 0x84, 0x46, 0x60, 0x8f, 0xa8,
+    0x6b, 0xe4, 0xa5, 0x6f, 0x08, 0x43, 0x68, 0xd0, 0xbe, 0xaa, 0xa5, 0xf6, 0x74, 0xd2, 0x23, 0x28,
+];
+
+fn decrypt_block(key: &[u8], number: usize, block: &mut [u8]) {
+    let data = aes::Aes128::new_from_slice(&key[..16]).unwrap();
+    let tweak = aes::Aes128::new_from_slice(&key[16..]).unwrap();
+    for (unit, part) in block.chunks_mut(512).enumerate() {
+        let start = (number * 8 + unit) as u128;
+        let mut mask = start.to_le_bytes().into();
+        tweak.encrypt_block(&mut mask);
+        let mut mask = u128::from_le_bytes(mask.into());
+        for cell in part.as_chunks_mut::<16>().0 {
+            let mut state = (u128::from_le_bytes(*cell) ^ mask).to_le_bytes().into();
+            data.decrypt_block(&mut state);
+            *cell = (u128::from_le_bytes(state.into()) ^ mask).to_le_bytes();
+            mask = mask << 1 ^ if mask >> 127 == 1 { 0x87 } else { 0 };
+        }
+    }
+}
+
+fn put_half(data: &mut [u8], at: usize, value: usize) {
+    data[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
+}
+
+/// Removes a record with an unaligned key and adds its space to the free lists.
+fn cut_record(node: &mut [u8], index: usize, key_len: usize, val_len: usize) {
+    let (key, val) = node_records(node)[index];
+    let entry = 56 + half(node, 40) + index * 8;
+    let count = half(node, 36);
+    for (list, chunk, from, len) in [(48, key, entry, key_len), (52, val, entry + 4, val_len)] {
+        let (first, total, at) = (half(node, list), half(node, list + 2), half(node, from));
+        put_half(node, chunk, first);
+        put_half(node, chunk + 2, len);
+        put_half(node, list, at);
+        put_half(node, list + 2, total + len);
+    }
+    let end = 56 + half(node, 40) + count * 8;
+    node.copy_within(entry + 8..end, entry);
+    node[end - 8..end].fill(0);
+    put_half(node, 36, count - 1);
+}
+
+/// Where the stream of an inode is among its extended fields.
+fn stream_field(node: &[u8], fields: usize) -> Option<usize> {
+    let count = half(node, fields);
+    let mut at = fields + 4 + count * 4;
+    for entry in (0..count).map(|index| fields + 4 + index * 4) {
+        if node[entry] == 8 {
+            return Some(at);
+        }
+        at += half(node, entry + 2).next_multiple_of(8);
+    }
+    None
+}
+
+/// Turns the metadata of the test image into that of an unencrypted volume for the checker.
+fn without_encryption(disk: &RefCell<Vec<u8>>) -> RefCell<Vec<u8>> {
+    let mut data = disk.borrow().clone();
+    let mut nodes = Vec::new();
+    let uuid = [&data[72..88], &data[72..88]].concat();
+    let place = word(&data, 1296) as usize;
+    let keybag = &mut data[place * 4096..][..4096];
+    decrypt_block(&uuid, place, keybag);
+    // The checker only knows the first entry, the place of the volume's keybag.
+    assert_eq!(
+        (word(keybag, 0), half(keybag, 48 + 16)),
+        (checksum(keybag), 3)
+    );
+    keybag[34] = 1;
+    keybag[36] = 64;
+    keybag[96..].fill(0);
+    seal(keybag);
+    for block in data.chunks_mut(4096) {
+        if &block[32..36] == b"APSB" && word(block, 0) == checksum(block) {
+            block[264] = 1;
+            seal(block);
+        } else if &block[32..36] == b"NXSB" && word(block, 0) == checksum(block) {
+            block[1264] &= !4;
+            seal(block);
+        } else if is_node(block, 0x0b) && half(block, 34) == 0 {
+            for (_, val) in node_records(block) {
+                if block[val] & 4 != 0 {
+                    block[val] &= !4;
+                    nodes.push(word(block, val + 8) as usize);
+                }
+            }
+            seal(block);
+        }
+    }
+    nodes.sort_unstable();
+    nodes.dedup();
+    for number in nodes {
+        let node = &mut data[number * 4096..][..4096];
+        let old = node.to_vec();
+        decrypt_block(&TEST_KEY, number, node);
+        if !is_node(node, 0x0e) {
+            node.copy_from_slice(&old);
+            continue;
+        }
+        assert_eq!(node[27], 0x10);
+        node[27] = 0;
+        if half(node, 34) == 0 {
+            for (key, val) in node_records(node) {
+                let crypto = match word(node, key) >> 60 {
+                    3 => stream_field(node, val + 92).map(|at| (at + 16, 4)),
+                    4 if node[val] & 1 != 0 => Some((val + 28, 4)),
+                    8 => Some((val + 16, word(node, val + 8))),
+                    _ => None,
+                };
+                if let Some((at, want)) = crypto {
+                    assert_eq!(word(node, at), want);
+                    node[at..at + 8].fill(0);
+                    if word(node, key) >> 60 == 8 {
+                        assert_eq!(node[val + 7], u8::from(want != 0));
+                        node[val + 7] = 0;
+                    }
+                }
+            }
+            let state = node_records(node)
+                .iter()
+                .position(|(key, _)| word(node, *key) >> 60 == 7);
+            if let Some(index) = state {
+                cut_record(node, index, 8, 24);
+            }
+        }
+        if half(node, 32) & 1 != 0 {
+            let records = word(node, 4096 - 16) - 1;
+            node[4096 - 16..4096 - 8].copy_from_slice(&records.to_le_bytes());
+        }
+        seal(node);
+    }
+    RefCell::new(data)
+}
+
+/// `ENCRYPTED_IMAGE` is the container inside `apfs_encrypted.dmg` of the dfvfs project.
+#[test]
+#[ignore = "needs ENCRYPTED_IMAGE and APFSCK"]
+fn changes_an_encrypted_container() {
+    let path = std::env::var("ENCRYPTED_IMAGE").expect("ENCRYPTED_IMAGE is not set");
+    let disk = RefCell::new(fs::read(path).unwrap());
+    let image = Image {
+        path: std::env::temp_dir().join(format!("apfs-write-encrypted-{}", std::process::id())),
+    };
+    let open = || {
+        let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+        fs.unlock(0, b"apfs-TEST").unwrap();
+        fs
+    };
+    image.check(&without_encryption(&disk), "encrypted before");
+
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    assert!(matches!(
+        fs.volume(0).unwrap().read_dir(2),
+        Err(Error::Locked)
+    ));
+    let made = fs.create(0, 2, "file", &file(0o100644), NOW);
+    assert_eq!(made, Err(Error::Locked));
+    assert_eq!(fs.unlock(0, b"apfs-test"), Err(Error::WrongSecret));
+    assert_eq!(fs.volume(0).unwrap().check_supported(), Err(Error::Locked));
+
+    let mut fs = open();
+    let old = digest(&fs.volume(0).unwrap());
+    assert_eq!(old.len(), 9);
+    let secret = b"this text must not be readable on the disk";
+    let id = fs
+        .create(0, 2, "secret name", &file(0o100644), NOW)
+        .unwrap();
+    fs.write(0, id, 1000, secret, NOW).unwrap();
+    fs.create_snapshot(0, "one", NOW).unwrap();
+    fs.write(0, id, 1010, b"is", NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&without_encryption(&disk), "encrypted write");
+    for text in [&secret[..], b"secret name"] {
+        assert!(!disk.borrow().windows(text.len()).any(|part| part == text));
+    }
+    let mut fs = open();
+    let volume = fs.volume(0).unwrap();
+    let snapshot = volume.open_snapshot("one").unwrap();
+    let mut part = [0; 43];
+    snapshot
+        .read(&snapshot.inode(id).unwrap(), 999, &mut part)
+        .unwrap();
+    assert_eq!(&part[1..], secret);
+    fs.delete_snapshot(0, "one", NOW).unwrap();
+    fs.remove(0, 2, "secret name", false, NOW).unwrap();
+    assert!(digest(&fs.volume(0).unwrap()) == old);
+
+    let mut names: Vec<_> = Vec::new();
+    walk(&fs.volume(0).unwrap(), |directory, entry| {
+        names.push((directory, entry.name))
+    });
+    for (directory, name) in names.iter().rev() {
+        fs.remove(0, *directory, name, false, NOW).unwrap();
+    }
+    let mut run = Run::new(0x2468_1357, 9000);
+    for round in 0..10 {
+        for _ in 0..120 {
+            run.step(&mut fs, 0);
+        }
+        assert!(
+            read_volume(&fs.volume(0).unwrap()) == run.model,
+            "before commit {round}"
+        );
+        fs.close().unwrap();
+        image.check(
+            &without_encryption(&disk),
+            &format!("encrypted round {round}"),
+        );
+        fs = open();
+        assert!(
+            read_volume(&fs.volume(0).unwrap()) == run.model,
+            "round {round}"
+        );
+    }
 }
 
 /// `WRITABLE_IMAGE` is a scratch copy of a container made by macOS.

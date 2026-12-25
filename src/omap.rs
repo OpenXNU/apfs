@@ -3,7 +3,7 @@ use crate::tree::{Key, Space, Tree};
 use crate::{Container, Device, Error, Result};
 
 pub(crate) const DELETED: u32 = 0x1;
-const ENCRYPTED: u32 = 0x4;
+pub(crate) const ENCRYPTED: u32 = 0x4;
 const NO_HEADER: u32 = 0x8;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -25,6 +25,7 @@ pub(crate) struct Mapping {
     pub xid: u64,
     pub block: u64,
     pub no_header: bool,
+    pub encrypted: bool,
 }
 
 pub(crate) fn root<D: Device>(container: &Container<D>, block: u64) -> Result<u64> {
@@ -55,9 +56,6 @@ pub(crate) fn lookup<D: Device>(
     if key.oid != oid || flags & DELETED != 0 {
         return Ok(None);
     }
-    if flags & ENCRYPTED != 0 {
-        return Err(Error::Unsupported("encrypted object"));
-    }
     if u32_at(val, 4)? != container.block_size() {
         return Err(Error::Unsupported("object size"));
     }
@@ -65,5 +63,6 @@ pub(crate) fn lookup<D: Device>(
         xid: key.xid,
         block: u64_at(val, 8)?,
         no_header: flags & NO_HEADER != 0,
+        encrypted: flags & ENCRYPTED != 0,
     }))
 }

@@ -19,6 +19,8 @@ pub enum Error {
     InvalidName,
     NoSpace,
     ReadOnly,
+    Locked,
+    WrongSecret,
     Failed,
 }
 
@@ -39,6 +41,8 @@ impl fmt::Display for Error {
             Self::InvalidName => f.write_str("invalid name"),
             Self::NoSpace => f.write_str("no space left"),
             Self::ReadOnly => f.write_str("read-only volume"),
+            Self::Locked => f.write_str("encrypted volume, it needs a password"),
+            Self::WrongSecret => f.write_str("wrong password"),
             Self::Failed => {
                 f.write_str("an earlier change failed, the container has to be reopened")
             }

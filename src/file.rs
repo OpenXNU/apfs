@@ -5,6 +5,7 @@ use unicode_normalization::char::{canonical_combining_class, decompose_canonical
 
 use crate::block::{array_at, owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
 use crate::compression::{Compressed, HEADER_XATTR};
+use crate::crypto::{UNIT, first_unit};
 use crate::tree::{Cursor, Key, Space, Tree};
 use crate::volume::RecordKey;
 use crate::{Device, Error, ROOT_INODE, Result, Volume};
@@ -395,6 +396,7 @@ struct Extent {
     start: u64,
     len: u64,
     block: u64,
+    crypto: u64,
 }
 
 impl<'c, D: Device> Volume<'c, D> {
@@ -566,7 +568,47 @@ impl<'c, D: Device> Volume<'c, D> {
             start,
             len,
             block: u64_at(val, 8)?,
+            crypto: if self.is_sealed() {
+                0
+            } else {
+                u64_at(val, 16)?
+            },
         }))
+    }
+
+    fn read_extent(&self, extent: &Extent, skip: u64, buf: &mut [u8]) -> Result<()> {
+        let Some(key) = self.key() else {
+            return self.container.read_bytes(extent.block, skip, buf);
+        };
+        let first = first_unit(extent.crypto, self.container.block_size());
+        let mut at = skip;
+        let mut rest = buf;
+        while !rest.is_empty() {
+            let (unit, inside) = (at / UNIT as u64, (at % UNIT as u64) as usize);
+            let whole = rest.len() - rest.len() % UNIT;
+            let len = if inside == 0 && whole != 0 {
+                whole
+            } else {
+                rest.len().min(UNIT - inside)
+            };
+            let (part, tail) = rest.split_at_mut_checked(len).ok_or(Error::Read)?;
+            if inside == 0 && whole != 0 {
+                self.container.read_bytes(extent.block, at, part)?;
+                key.decrypt(first.wrapping_add(unit), part)?;
+            } else {
+                let mut copy = [0; UNIT];
+                let start = unit * UNIT as u64;
+                self.container.read_bytes(extent.block, start, &mut copy)?;
+                key.decrypt(first.wrapping_add(unit), &mut copy)?;
+                let source = copy.iter().skip(inside);
+                part.iter_mut()
+                    .zip(source)
+                    .for_each(|(to, from)| *to = *from);
+            }
+            at += len as u64;
+            rest = tail;
+        }
+        Ok(())
     }
 
     pub(crate) fn read_stream(
@@ -594,8 +636,8 @@ impl<'c, D: Device> Volume<'c, D> {
             let len = usize::try_from(run).unwrap_or(usize::MAX).min(rest.len());
             let (part, tail) = rest.split_at_mut_checked(len).ok_or(Error::Read)?;
             match extent {
-                Some(Extent { start, block, .. }) if block != 0 => {
-                    self.container.read_bytes(block, at - start, part)?;
+                Some(extent) if extent.block != 0 => {
+                    self.read_extent(&extent, at - extent.start, part)?;
                 }
                 _ => part.fill(0),
             }

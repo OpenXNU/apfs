@@ -12,6 +12,9 @@ use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
 
 const TREE: u32 = ObjectType::TreeRoot as u32;
+/// Fields of the volume superblock.
+const REVERT_TO: usize = 160;
+const ROOT_FROM: usize = 968;
 const NAMES: u64 = u64::MAX >> 4;
 
 /// A version of an object that only the deleted snapshot used.
@@ -148,19 +151,146 @@ impl<D: DeviceMut> Filesystem<D> {
     /// Deletes a snapshot and frees what only it was using.
     pub fn delete_snapshot(&mut self, volume: usize, name: &str, now: u64) -> Result<()> {
         self.begin(volume, now, 16)?;
+        let xid = self.find_snapshot(volume, name)?;
+        self.run(|fs| fs.drop_snapshot(volume, xid, name))
+    }
+
+    fn find_snapshot(&self, volume: usize, name: &str) -> Result<u64> {
         let name_key = named_key(NAMES, RecordKey::SNAPSHOT_NAME, name);
         let xid = self.find(&self.snapshot_tree(volume)?, &name_key)?;
-        let xid = u64_at(&xid.ok_or(Error::NotFound)?, 0)?;
+        u64_at(&xid.ok_or(Error::NotFound)?, 0)
+    }
+
+    fn drop_snapshot(&mut self, volume: usize, xid: u64, name: &str) -> Result<()> {
+        let name_key = named_key(NAMES, RecordKey::SNAPSHOT_NAME, name);
         let mut kept = Vec::new();
         for snapshot in self.volume(volume)?.snapshots()? {
             kept.push(snapshot?.transaction);
         }
         kept.retain(|other| *other != xid);
+        self.merge_references(volume, xid, &kept)?;
+        self.drop_versions(volume, &kept)?;
+        self.drop_snapshot_records(volume, xid, &name_key, &kept)?;
+        for at in [REVERT_TO, ROOT_FROM] {
+            if u64_at(&self.state(volume)?.data, at)? == xid {
+                put_u64(&mut self.state_mut(volume)?.data, at, 0)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Makes `finish_revert` go back to a snapshot. Commits at once.
+    pub fn request_revert(&mut self, volume: usize, name: &str, now: u64) -> Result<()> {
+        self.point_to_snapshot(volume, REVERT_TO, Some(name), now)
+    }
+
+    /// Chooses the snapshot that a system starts from. Commits at once.
+    pub fn set_root_snapshot(&mut self, volume: usize, name: Option<&str>, now: u64) -> Result<()> {
+        self.point_to_snapshot(volume, ROOT_FROM, name, now)
+    }
+
+    fn point_to_snapshot(
+        &mut self,
+        volume: usize,
+        at: usize,
+        name: Option<&str>,
+        now: u64,
+    ) -> Result<()> {
+        self.begin(volume, now, 16)?;
+        let xid = name.map_or(Ok(0), |name| self.find_snapshot(volume, name))?;
+        self.run(|fs| put_u64(&mut fs.state_mut(volume)?.data, at, xid))?;
+        self.commit()
+    }
+
+    /// Goes back to the snapshot that was asked for, if any. The volume must not be in use.
+    pub fn finish_revert(&mut self, volume: usize, now: u64) -> Result<bool> {
+        let xid = self.volume(volume)?.revert_to;
+        if xid == 0 {
+            return Ok(false);
+        }
+        self.begin(volume, now, 16)?;
+        let mut newer = Vec::new();
+        let mut found = false;
+        for snapshot in self.volume(volume)?.snapshots()? {
+            let snapshot = snapshot?;
+            found |= snapshot.transaction == xid;
+            if snapshot.transaction > xid {
+                newer.push((snapshot.transaction, snapshot.name));
+            }
+        }
+        if !found {
+            return Err(Error::Corrupt("snapshot to revert to"));
+        }
         self.run(|fs| {
-            fs.merge_references(volume, xid, &kept)?;
-            fs.drop_versions(volume, &kept)?;
-            fs.drop_snapshot_records(volume, xid, &name_key, &kept)
-        })
+            for (xid, name) in newer {
+                fs.drop_snapshot(volume, xid, &name)?;
+            }
+            fs.drop_changes(volume, xid)?;
+            fs.restore_superblock(volume, xid)
+        })?;
+        self.commit()?;
+        Ok(true)
+    }
+
+    /// Frees everything that was written after the newest snapshot.
+    fn drop_changes(&mut self, volume: usize, xid: u64) -> Result<()> {
+        let owner = Owner::Volume(volume);
+        let mut target = self.references(volume)?;
+        let mut added = Vec::new();
+        let mut cursor = self.tree(&target)?.ceil(&RecordKey::first(0, 0))?;
+        while let Some(at) = &mut cursor {
+            let (key, val) = at.record()?;
+            added.extend(Reference::parse(key, val)?.new_blocks());
+            if !at.advance::<RecordKey>()? {
+                break;
+            }
+        }
+        for run in added {
+            self.free(owner, run)?;
+        }
+        for block in self.tree_blocks(&target)? {
+            self.free(owner, (block, 1))?;
+        }
+        target.root = self.new_tree(&target)?;
+        put_u64(&mut self.state_mut(volume)?.data, 144, target.root)?;
+
+        let mut newer = Vec::new();
+        let tree = self.object_map(owner)?;
+        let mut cursor = self.tree(&tree)?.ceil(&OmapKey { oid: 0, xid: 0 })?;
+        while let Some(at) = &mut cursor {
+            let (key, val) = at.record()?;
+            let key = OmapKey::parse(key)?;
+            if key.xid > xid {
+                let deleted = u32_at(val, 0)? & DELETED != 0;
+                newer.push((key, (!deleted).then_some(u64_at(val, 8)?)));
+            }
+            if !at.advance::<OmapKey>()? {
+                break;
+            }
+        }
+        for (key, block) in newer {
+            self.edit_map(owner, &pair(key.oid, key.xid), Edit::Remove)?;
+            if let Some(block) = block {
+                self.free(owner, (block, 1))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_superblock(&mut self, volume: usize, xid: u64) -> Result<()> {
+        let (_, info) = self.snapshot_references(volume, xid)?;
+        let old = self
+            .container
+            .read_object(u64_at(&info, 8)?, ObjectType::Volume)?;
+        let data = &mut self.state_mut(volume)?.data;
+        // The type and number of the record tree, the file counts and the name.
+        for part in [116..120, 136..144, 184..216, 704..964] {
+            let from = old.get(part.clone()).ok_or(Error::Failed)?;
+            data.get_mut(part)
+                .ok_or(Error::Failed)?
+                .copy_from_slice(from);
+        }
+        put_u64(data, REVERT_TO, 0)
     }
 
     fn drop_versions(&mut self, volume: usize, kept: &[u64]) -> Result<()> {

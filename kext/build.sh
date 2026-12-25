@@ -6,7 +6,9 @@ cd "$(dirname "$0")"
 target=target/x86_64-xnu/release
 bundle=target/apfs.kext/Contents
 framework=$KERNEL_HEADERS/System/Library/Frameworks/Kernel.framework
-[ -n "$SKIP_RUST" ] || MACOSX_DEPLOYMENT_TARGET=11.0 cargo "+${RUST_NIGHTLY:-nightly}" build --release \
+# The kernel does not save vector registers for us.
+[ -n "$SKIP_RUST" ] || RUSTFLAGS='--cfg aes_backend="soft" --cfg sha2_backend="soft"' \
+	MACOSX_DEPLOYMENT_TARGET=11.0 cargo "+${RUST_NIGHTLY:-nightly}" build --release \
 	-Z build-std=core,alloc -Z json-target-spec --target x86_64-xnu.json
 [ -z "$SKIP_LINK" ] || exit 0
 mkdir -p "$bundle/MacOS"

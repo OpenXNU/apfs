@@ -41,6 +41,7 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define WRITE_SIZE (256 * 1024)
 
 #define MAX_XATTR (64 * 1024 * 1024)
+#define MAX_SECRET 512
 #define LIST_SIZE (32 * 1024)
 
 /* What libignition, launchd and others pass to ask for the device of a volume. */
@@ -1154,6 +1155,46 @@ op_mknod(struct vnop_mknod_args *ap)
 }
 
 static int
+op_clonefile(struct vnop_clonefile_args *ap)
+{
+	struct node *node = vnode_fsnode(ap->a_fvp);
+	struct node *dir = vnode_fsnode(ap->a_dvp);
+	struct volume *volume = node->volume;
+	struct apfs_place place = place_of(ap->a_dvp, ap->a_cnp);
+	uint64_t id;
+
+	if (!volume->writable) {
+		return EROFS;
+	}
+	if (!vnode_isreg(ap->a_fvp) && !vnode_islnk(ap->a_fvp)) {
+		return ENOTSUP;
+	}
+	if (vnode_isreg(ap->a_fvp)) {
+		push_pages(ap->a_fvp, 0, node->attributes.size);
+	}
+	struct apfs_fs *fs = enter(volume);
+	int error = apfs_clone(fs, &volume->target, node->attributes.id, &place, apfs_now(), &id);
+	if (error == 0) {
+		error = refresh(dir);
+	}
+	leave(volume, 0);
+	if (error) {
+		return error;
+	}
+	cache_purge_negatives(ap->a_dvp);
+	error = get_vnode(volume, vnode_mount(ap->a_dvp), id, ap->a_dvp, ap->a_cnp, ap->a_vpp);
+	if (error == 0) {
+		error = set_attributes(*ap->a_vpp, ap->a_vap);
+		VATTR_SET_SUPPORTED(ap->a_vap, va_type);
+		if (error) {
+			vnode_put(*ap->a_vpp);
+			*ap->a_vpp = NULLVP;
+		}
+	}
+	return error;
+}
+
+static int
 op_mkdir(struct vnop_mkdir_args *ap)
 {
 	return create_node(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap, S_IFDIR, NULL);
@@ -1846,6 +1887,7 @@ static const struct vnodeopv_entry_desc vnode_entries[] = {
 	OP(vnop_rmdir_desc, op_rmdir),
 	OP(vnop_link_desc, op_link),
 	OP(vnop_rename_desc, op_rename),
+	OP(vnop_clonefile_desc, op_clonefile),
 	OP(vnop_read_desc, op_read),
 	OP(vnop_write_desc, op_write),
 	OP(vnop_ioctl_desc, op_ioctl),
@@ -1954,15 +1996,55 @@ update_info(struct volume *volume)
 }
 
 static int
+check_volume(struct volume *volume)
+{
+	struct apfs_fs *fs = enter(volume);
+	return leave(volume, apfs_volume_check(fs, &volume->target));
+}
+
+/* Our own addition to the arguments of mount, after the name of the device. */
+struct unlock_args {
+	char magic[8];
+	user_addr_t secret;
+	uint64_t len;
+};
+
+static int
+unlock_volume(struct volume *volume, user_addr_t data)
+{
+	struct unlock_args args;
+	char secret[MAX_SECRET];
+
+	if (data == USER_ADDR_NULL || copyin(data, &args, sizeof(args)) != 0 ||
+	    memcmp(args.magic, "OXNUPASS", sizeof(args.magic)) != 0) {
+		return ENEEDAUTH;
+	}
+	if (args.len > sizeof(secret)) {
+		return EINVAL;
+	}
+	int error = copyin(args.secret, secret, (size_t)args.len);
+	if (error == 0) {
+		struct apfs_fs *fs = enter(volume);
+		error = leave(volume, apfs_unlock(fs, volume->target.index, secret, (size_t)args.len));
+	}
+	memset_s(secret, sizeof(secret), 0, sizeof(secret));
+	return error;
+}
+
+static int
 start_writing(struct volume *volume)
 {
 	if (!volume->info.writable) {
 		return EROFS;
 	}
 	struct apfs_fs *fs = enter(volume);
-	int error = leave(volume, apfs_reclaim_all(fs, &volume->target, apfs_now()));
+	int error = apfs_finish_revert(fs, &volume->target, apfs_now());
+	if (error == 0) {
+		error = apfs_reclaim_all(fs, &volume->target, apfs_now());
+	}
+	leave(volume, 0);
 	volume->writable = error == 0;
-	return error;
+	return error != 0 ? error : update_info(volume);
 }
 
 static void
@@ -2020,8 +2102,8 @@ mount_related(mount_t mp, struct volume *from, struct apfs_target target, int32_
 	volume->target = target;
 	apfs_media_hold(volume->container);
 	int error = update_info(volume);
-	if (error == 0 && !volume->info.supported) {
-		error = ENOTSUP;
+	if (error == 0) {
+		error = check_volume(volume);
 	}
 	if (error == 0 && (!writable || start_writing(volume) != 0)) {
 		vfs_setflags(mp, MNT_RDONLY);
@@ -2079,11 +2161,28 @@ mount_role(mount_t mp, const fs_role_mount_args_t *args)
 }
 
 static int
+point_to_snapshot(mount_t mp, const struct componentname *name, bool revert)
+{
+	struct volume *volume = vfs_fsprivate(mp);
+	size_t len = strnlen(name->cn_nameptr, (size_t)name->cn_namelen);
+	if (!volume->writable) {
+		return EROFS;
+	}
+	struct apfs_fs *fs = enter(volume);
+	return leave(volume, (revert ? apfs_request_revert : apfs_set_root_snapshot)(fs, &volume->target,
+	    name->cn_nameptr, len, apfs_now()));
+}
+
+static int
 fs_ioctl(mount_t mp, u_long command, caddr_t data, __unused int flags, __unused vfs_context_t context)
 {
 	switch (command) {
 	case VFSIOC_MOUNT_SNAPSHOT:
 		return mount_snapshot(mp, (const struct fs_snapshot_mount_args *)data);
+	case VFSIOC_REVERT_SNAPSHOT:
+		return point_to_snapshot(mp, ((const struct fs_snapshot_revert_args *)data)->sr_cnp, true);
+	case VFSIOC_ROOT_SNAPSHOT:
+		return point_to_snapshot(mp, ((const struct fs_snapshot_root_args *)data)->sr_cnp, false);
 	case VFSIOC_MOUNT_BYROLE:
 		return mount_role(mp, (const fs_role_mount_args_t *)data);
 	default:
@@ -2092,7 +2191,7 @@ fs_ioctl(mount_t mp, u_long command, caddr_t data, __unused int flags, __unused 
 }
 
 static int
-fs_mount(mount_t mp, vnode_t device, __unused user_addr_t data, vfs_context_t context)
+fs_mount(mount_t mp, vnode_t device, user_addr_t data, vfs_context_t context)
 {
 	struct volume *volume;
 	if (vfs_isupdate(mp)) {
@@ -2122,8 +2221,18 @@ fs_mount(mount_t mp, vnode_t device, __unused user_addr_t data, vfs_context_t co
 	if (error == 0) {
 		error = update_info(volume);
 	}
-	if (error == 0 && !volume->info.supported) {
-		error = ENOTSUP;
+	if (error == 0) {
+		error = check_volume(volume);
+	}
+	if (error == ENEEDAUTH) {
+		error = unlock_volume(volume, data);
+	}
+	if (error == 0 && (vfs_flags(mp) & MNT_ROOTFS) && volume->info.root_snapshot != 0) {
+		volume->target.snapshot = volume->info.root_snapshot;
+		vfs_setflags(mp, MNT_RDONLY);
+	}
+	if (error == 0) {
+		error = update_info(volume);
 	}
 	if (error == 0 && !vfs_isrdonly(mp) && start_writing(volume) != 0) {
 		vfs_setflags(mp, MNT_RDONLY);
@@ -2217,8 +2326,10 @@ fs_getattr(mount_t mp, struct vfs_attr *fa, __unused vfs_context_t context)
 		bzero(&fa->f_capabilities, sizeof(fa->f_capabilities));
 		fa->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = format;
 		fa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] = format | VOL_CAP_FMT_CASE_SENSITIVE;
-		fa->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT;
-		fa->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT;
+		fa->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT |
+		    VOL_CAP_INT_CLONE;
+		fa->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT |
+		    VOL_CAP_INT_CLONE;
 		VFSATTR_SET_SUPPORTED(fa, f_capabilities);
 	}
 	if (VFSATTR_IS_ACTIVE(fa, f_vol_name)) {

@@ -24,6 +24,8 @@ const ENOSPC: c_int = 28;
 const EROFS: c_int = 30;
 const ENOTSUP: c_int = 45;
 const ENOTEMPTY: c_int = 66;
+const EAUTH: c_int = 80;
+const ENEEDAUTH: c_int = 81;
 const EILSEQ: c_int = 92;
 
 const ALLOC_ALIGN: usize = 16;
@@ -130,6 +132,7 @@ pub struct Info {
     used: u64,
     files: u64,
     directories: u64,
+    root_snapshot: u64,
     block_size: u32,
     index: u32,
     role: u16,
@@ -137,7 +140,6 @@ pub struct Info {
     sealed: bool,
     encrypted: bool,
     writable: bool,
-    supported: bool,
     uuid: [u8; 16],
     group: [u8; 16],
     container: [u8; 16],
@@ -153,6 +155,7 @@ impl Info {
             used: 0,
             files: 0,
             directories: 0,
+            root_snapshot: 0,
             block_size: container.block_size(),
             index: 0,
             role: 0,
@@ -160,7 +163,6 @@ impl Info {
             sealed: false,
             encrypted: false,
             writable: fs.read_only().is_none(),
-            supported: true,
             uuid: [0; 16],
             group: [0; 16],
             container: *container.uuid(),
@@ -175,13 +177,13 @@ impl Info {
             used: volume.used_blocks(),
             files: volume.file_count(),
             directories: volume.directory_count(),
+            root_snapshot: volume.root_snapshot(),
             index: target.index,
             role: volume.role(),
             case_insensitive: volume.is_case_insensitive(),
             sealed: volume.is_sealed(),
             encrypted: volume.is_encrypted(),
             writable,
-            supported: volume.check_supported().is_ok(),
             uuid: *volume.uuid(),
             group: *volume.group(),
             ..Self::of_container(fs)
@@ -236,6 +238,8 @@ fn errno(error: Error) -> c_int {
         Error::InvalidName => EINVAL,
         Error::NoSpace => ENOSPC,
         Error::ReadOnly => EROFS,
+        Error::Locked => ENEEDAUTH,
+        Error::WrongSecret => EAUTH,
         _ => EIO,
     }
 }
@@ -316,6 +320,25 @@ pub unsafe extern "C" fn apfs_container_info(fs: &Fs, info: *mut Info) {
 pub unsafe extern "C" fn apfs_volume_info(fs: &Fs, target: &Target, info: *mut Info) -> c_int {
     let result = Info::of_volume(fs, target);
     status(result.map(|found| unsafe { info.write(found) }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_volume_check(fs: &Fs, target: &Target) -> c_int {
+    let check = |volume: Volume<'_, _>| volume.check_supported().map_err(errno);
+    status(target.view(fs).and_then(check))
+}
+
+/// # Safety
+/// `secret` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_unlock(
+    fs: &mut Fs,
+    index: u32,
+    secret: *const u8,
+    len: usize,
+) -> c_int {
+    let secret = unsafe { slice::from_raw_parts(secret, len) };
+    status(fs.unlock(index as usize, secret).map_err(errno))
 }
 
 /// Adds a volume with the name, role, numbers and case rule in `info`, and sets its index.
@@ -627,6 +650,26 @@ pub extern "C" fn apfs_link(fs: &mut Fs, target: &Target, id: u64, to: &Place, n
 }
 
 /// # Safety
+/// `made` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_clone(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    to: &Place,
+    now: u64,
+    made: *mut u64,
+) -> c_int {
+    let mut clone = || {
+        let (directory, name) = to.get()?;
+        let volume = target.change()?;
+        fs.clone_file(volume, id, directory, name, now)
+            .map_err(errno)
+    };
+    status(clone().map(|id| unsafe { *made = id }))
+}
+
+/// # Safety
 /// `data` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_write(
@@ -757,4 +800,46 @@ pub unsafe extern "C" fn apfs_delete_snapshot(
             .map_err(errno)
     };
     status(delete())
+}
+
+/// # Safety
+/// `name` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_request_revert(
+    fs: &mut Fs,
+    target: &Target,
+    name: *const c_char,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let mut request = || {
+        let name = unsafe { text(name, len) }?;
+        fs.request_revert(target.change()?, name, now)
+            .map_err(errno)
+    };
+    status(request())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_finish_revert(fs: &mut Fs, target: &Target, now: u64) -> c_int {
+    let revert = |volume| fs.finish_revert(volume, now).map(|_| ()).map_err(errno);
+    status(target.change().and_then(revert))
+}
+
+/// # Safety
+/// `name` must be readable for `len` bytes. An empty name stands for the current state.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_set_root_snapshot(
+    fs: &mut Fs,
+    target: &Target,
+    name: *const c_char,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let mut set = || {
+        let name = Some(unsafe { text(name, len) }?).filter(|name| !name.is_empty());
+        fs.set_root_snapshot(target.change()?, name, now)
+            .map_err(errno)
+    };
+    status(set())
 }

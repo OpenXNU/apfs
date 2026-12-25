@@ -11,6 +11,7 @@ mod volumes;
 use alloc::vec::Vec;
 
 use crate::block::{ObjectType, PHYSICAL, finish, put_u64, u32_at, u64_at};
+use crate::crypto::Xts;
 use crate::{Container, DeviceMut, Error, Result, Volume, omap};
 use node::Order;
 use space::{Run, Space};
@@ -109,7 +110,27 @@ impl<D: DeviceMut> Filesystem<D> {
     pub fn volume(&self, index: usize) -> Result<Volume<'_, Overlay<D>>> {
         let state = self.volumes.get(index).ok_or(Error::NotFound)?;
         let map_root = u64_at(&state.map, 48)?;
-        Volume::parse(&self.container, &state.data, self.xid, Some(map_root))
+        Volume::parse(
+            &self.container,
+            &state.data,
+            self.xid,
+            Some(map_root),
+            self.container.keys.get(&state.oid),
+        )
+    }
+
+    /// Makes an encrypted volume usable with a user's password or the recovery key.
+    pub fn unlock(&mut self, volume: usize, secret: &[u8]) -> Result<()> {
+        self.state(volume)?;
+        self.container.unlock(volume, secret)
+    }
+
+    /// The key for new blocks of file records and file data.
+    fn key(&self, owner: Owner) -> Result<Option<&Xts>> {
+        match owner {
+            Owner::Container => Ok(None),
+            Owner::Volume(index) => Ok(self.volume(index)?.key()),
+        }
     }
 
     /// Why the container cannot be changed, if it cannot.
@@ -250,6 +271,11 @@ impl<D: DeviceMut> Filesystem<D> {
         put_u64(data, 128, map_block)?;
         put_u64(data, 256, now)?;
         if u64_at(data, 312)? != xid {
+            // The clone flags stay valid only if they were valid after the last change.
+            let clones = u64_at(data, 992)?;
+            if clones != 0 && clones == u64_at(data, 360)? {
+                put_u64(data, 992, xid)?;
+            }
             if data.get(320..320 + WRITER.len()) != Some(WRITER) {
                 data.copy_within(320..656, 368);
                 data.get_mut(320..368).unwrap_or_default().fill(0);

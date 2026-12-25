@@ -3,8 +3,9 @@ use core::cmp::Ordering;
 
 use super::node::{Change, Layout, Order, Record, new_info, put_info};
 use super::{Filesystem, Owner};
-use crate::block::{ObjectType, PHYSICAL, finish, put_u32, put_u64, u64_at};
-use crate::omap::{self, DELETED, Mapping};
+use crate::block::{self, ObjectType, PHYSICAL, finish, put_u32, put_u64, u64_at};
+use crate::crypto::first_unit;
+use crate::omap::{self, DELETED, ENCRYPTED, Mapping};
 use crate::tree::{MAX_DEPTH, Node, Shape, Space, Tree};
 use crate::{DeviceMut, Error, Result};
 
@@ -93,6 +94,7 @@ impl<D: DeviceMut> Filesystem<D> {
             Space::Virtual {
                 omap_root: self.object_map(target.owner)?.root,
                 xid: self.xid,
+                key: self.key(target.owner)?,
             }
         };
         Ok(Tree {
@@ -157,7 +159,7 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<Outcome> {
         let tree = self.tree(target)?;
         let at = tree.locate(id)?;
-        let node = tree.load_at(at.block, at.no_header, parent)?;
+        let node = tree.load_at(&at, parent)?;
         if node.shape.hashed || at.no_header {
             return Err(Error::ReadOnly);
         }
@@ -368,7 +370,7 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<Option<Vec<u8>>> {
         let tree = self.tree(target)?;
         let at = tree.locate(id)?;
-        let child = tree.load_at(at.block, at.no_header, Some(root))?;
+        let child = tree.load_at(&at, Some(root))?;
         let mut records: Vec<Record<'_>> = Vec::with_capacity(child.count);
         for index in 0..child.count {
             let (key, val) = child.record(index)?;
@@ -421,14 +423,19 @@ impl<D: DeviceMut> Filesystem<D> {
             Some((id, _)) => id,
             None => self.next_oid()?,
         };
-        finish(&mut data, id, self.xid, kind, subtype)?;
-        match old {
-            Some((_, at)) if at.xid == self.xid => self.container.device.put(at.block, data),
-            _ => {
-                let (block, _) = self.allocate(target.owner, 1)?;
-                self.container.device.put(block, data);
-                self.assign(target.owner, id, block)?;
-            }
+        let encrypted = self.key(target.owner)?.map_or(0, |_| block::ENCRYPTED);
+        finish(&mut data, id, self.xid, kind | encrypted, subtype)?;
+        let place = old.filter(|(_, at)| at.xid == self.xid);
+        let at = match place {
+            Some((_, old)) => old.block,
+            None => self.allocate(target.owner, 1)?.0,
+        };
+        if let Some(key) = self.key(target.owner)? {
+            key.encrypt(first_unit(at, self.container.block_size), &mut data)?;
+        }
+        self.container.device.put(at, data);
+        if place.is_none() {
+            self.assign(target.owner, id, at)?;
         }
         Ok(id)
     }
@@ -461,6 +468,9 @@ impl<D: DeviceMut> Filesystem<D> {
     /// Points a virtual object at a new block and frees the old one unless a snapshot needs it.
     pub(super) fn assign(&mut self, owner: Owner, oid: u64, block: u64) -> Result<()> {
         let mut val = [0; 16];
+        if self.key(owner)?.is_some() {
+            put_u32(&mut val, 0, ENCRYPTED)?;
+        }
         put_u32(&mut val, 4, self.container.block_size)?;
         put_u64(&mut val, 8, block)?;
         let key = pair(oid, self.xid);

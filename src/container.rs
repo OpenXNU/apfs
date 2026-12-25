@@ -1,7 +1,9 @@
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use crate::block::{ObjectType, array_at, checksum_valid, has_type, u32_at, u64_at, zeroed};
-use crate::{Device, Error, Result, Volume, omap};
+use crate::crypto::Xts;
+use crate::{Device, Error, Result, Volume, keybag, omap};
 
 const MAGIC: [u8; 4] = *b"NXSB";
 const INCOMPAT_V2: u64 = 0x2;
@@ -15,6 +17,8 @@ pub struct Container<D> {
     pub(crate) xid: u64,
     pub(crate) omap_root: u64,
     pub(crate) volumes: Vec<u64>,
+    pub(crate) keys: BTreeMap<u64, Xts>,
+    keybag: (u64, u64),
     uuid: [u8; 16],
 }
 
@@ -40,6 +44,8 @@ impl<D: Device> Container<D> {
             xid: 0,
             omap_root: 0,
             volumes: Vec::new(),
+            keys: BTreeMap::new(),
+            keybag: (0, 0),
             uuid: [0; 16],
         };
         let block = container.latest_superblock()?;
@@ -48,6 +54,7 @@ impl<D: Device> Container<D> {
         }
         container.xid = u64_at(&block, 16)?;
         container.uuid = array_at(&block, 72)?;
+        container.keybag = (u64_at(&block, 1296)?, u64_at(&block, 1304)?);
         let slots = u32_at(&block, 180)? as usize;
         if slots > MAX_VOLUMES {
             return Err(Error::Corrupt("volume count"));
@@ -107,7 +114,20 @@ impl<D: Device> Container<D> {
         let oid = *self.volumes.get(index).ok_or(Error::NotFound)?;
         let found = omap::lookup(self, self.omap_root, oid, self.xid)?
             .ok_or(Error::Corrupt("volume is not mapped"))?;
-        Volume::load(self, found.block, self.xid, None)
+        Volume::load(self, found.block, self.xid, None, self.keys.get(&oid))
+    }
+
+    /// Makes an encrypted volume readable with a user's password or the recovery key.
+    pub fn unlock(&mut self, index: usize, secret: &[u8]) -> Result<()> {
+        let volume = self.volume(index)?;
+        if !volume.is_encrypted() {
+            return Ok(());
+        }
+        volume.check_features()?;
+        let key = keybag::unlock(self, self.keybag, volume.uuid(), secret)?;
+        let oid = *self.volumes.get(index).ok_or(Error::NotFound)?;
+        self.keys.insert(oid, key);
+        Ok(())
     }
 
     pub(crate) fn read_block(&self, block: u64) -> Result<Vec<u8>> {

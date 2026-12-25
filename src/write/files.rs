@@ -504,7 +504,7 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Creates a file that shares its data blocks with another one.
+    /// Creates a file that shares its data blocks with another one, or copies a symbolic link.
     pub fn clone_file(
         &mut self,
         volume: usize,
@@ -515,7 +515,12 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<u64> {
         self.begin(volume, now, 0)?;
         self.check_free_name(volume, directory, name)?;
-        let mut source = self.check_file(volume, id)?;
+        let mut source = self.inode_record(volume, id)?;
+        match source.mode()? >> 12 {
+            8 | 10 => {}
+            4 => return Err(Error::IsDirectory),
+            _ => return Err(Error::InvalidName),
+        }
         self.run(|fs| {
             let new = fs.next_id(volume)?;
             let stream = source.stream()?;
@@ -551,7 +556,7 @@ impl<D: DeviceMut> Filesystem<D> {
             let entry = EntryRecord::new(new, now, source.mode()?);
             fs.put_entry(volume, directory, name, &entry)?;
             fs.touch_directory(volume, directory, 1)?;
-            fs.add(volume, FILES, 1)?;
+            fs.add(volume, counter(source.mode()?), 1)?;
             Ok(new)
         })
     }
@@ -668,10 +673,7 @@ impl<D: DeviceMut> Filesystem<D> {
             val.extend(data);
         } else {
             let stream_id = self.next_id(volume)?;
-            let mut stream = Stream {
-                id: stream_id,
-                ..Stream::default()
-            };
+            let mut stream = self.empty_stream(volume, stream_id)?;
             self.write_stream(volume, &mut stream, 0, data)?;
             val = (XATTR_STREAM | owned).to_le_bytes().to_vec();
             val.extend(48u16.to_le_bytes());

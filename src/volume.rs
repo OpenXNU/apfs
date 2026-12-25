@@ -3,11 +3,13 @@ use alloc::string::String;
 use crate::block::{
     ObjectType, array_at, is_physical, owned_str, terminated, u16_at, u32_at, u64_at,
 };
+use crate::crypto::Xts;
 use crate::tree::{Cursor, Key, Space, Tree};
 use crate::{Container, Device, Error, Result, omap};
 
 const MAGIC: [u8; 4] = *b"APSB";
 const UNENCRYPTED: u64 = 0x1;
+const ONE_KEY: u64 = 0x8;
 
 const CASE_INSENSITIVE: u64 = 0x01;
 const DATALESS_SNAPSHOTS: u64 = 0x02;
@@ -71,6 +73,10 @@ pub struct Volume<'c, D> {
     pub(crate) integrity: u64,
     pub(crate) xid: u64,
     pub(crate) omap_root: u64,
+    key: Option<&'c Xts>,
+    rolling: u64,
+    pub(crate) revert_to: u64,
+    root_snapshot: u64,
     root_tree: u64,
     root_physical: bool,
     snapshot_tree: u64,
@@ -94,9 +100,10 @@ impl<'c, D: Device> Volume<'c, D> {
         block: u64,
         xid: u64,
         omap_root: Option<u64>,
+        key: Option<&'c Xts>,
     ) -> Result<Self> {
         let sb = container.read_object(block, ObjectType::Volume)?;
-        Self::parse(container, &sb, xid, omap_root)
+        Self::parse(container, &sb, xid, omap_root, key)
     }
 
     pub(crate) fn parse(
@@ -104,6 +111,7 @@ impl<'c, D: Device> Volume<'c, D> {
         sb: &[u8],
         xid: u64,
         omap_root: Option<u64>,
+        key: Option<&'c Xts>,
     ) -> Result<Self> {
         if array_at(sb, 32)? != MAGIC {
             return Err(Error::Corrupt("volume magic"));
@@ -111,6 +119,10 @@ impl<'c, D: Device> Volume<'c, D> {
         Ok(Self {
             container,
             xid,
+            key,
+            rolling: u64_at(sb, 976)?,
+            revert_to: u64_at(sb, 160)?,
+            root_snapshot: u64_at(sb, 968)?,
             omap_root: match omap_root {
                 Some(root) => root,
                 None => omap::root(container, u64_at(sb, 128)?)?,
@@ -142,6 +154,7 @@ impl<'c, D: Device> Volume<'c, D> {
             Space::Virtual {
                 omap_root: self.omap_root,
                 xid: self.xid,
+                key: self.key(),
             }
         };
         Tree {
@@ -179,6 +192,7 @@ impl<'c, D: Device> Volume<'c, D> {
             found.superblock,
             transaction,
             Some(self.omap_root),
+            self.key,
         )
     }
 
@@ -196,6 +210,7 @@ impl<'c, D: Device> Volume<'c, D> {
                     superblock,
                     transaction,
                     Some(self.omap_root),
+                    self.key,
                 );
             }
         }
@@ -203,16 +218,32 @@ impl<'c, D: Device> Volume<'c, D> {
     }
 }
 
-impl<D> Volume<'_, D> {
-    pub fn check_supported(&self) -> Result<()> {
+impl<'c, D> Volume<'c, D> {
+    pub(crate) fn key(&self) -> Option<&'c Xts> {
+        self.key.filter(|_| self.is_encrypted())
+    }
+
+    /// Whether the volume can be used, except that it may still need a password.
+    pub(crate) fn check_features(&self) -> Result<()> {
         if self.incompatible & !KNOWN != 0 {
             return Err(Error::Unsupported("volume features"));
         }
-        if self.is_encrypted() {
-            return Err(Error::Unsupported("encrypted volume"));
+        if self.is_encrypted() && self.flags & ONE_KEY == 0 {
+            return Err(Error::Unsupported("encryption by hardware"));
+        }
+        if self.rolling != 0 {
+            return Err(Error::Unsupported("volume whose encryption is changing"));
         }
         if self.is_sealed() && self.extent_tree == 0 {
             return Err(Error::Corrupt("sealed volume without extents"));
+        }
+        Ok(())
+    }
+
+    pub fn check_supported(&self) -> Result<()> {
+        self.check_features()?;
+        if self.is_encrypted() && self.key.is_none() {
+            return Err(Error::Locked);
         }
         Ok(())
     }
@@ -264,6 +295,11 @@ impl<D> Volume<'_, D> {
 
     pub fn directory_count(&self) -> u64 {
         self.directory_count
+    }
+
+    /// The transaction of the snapshot that a system starts from, or zero.
+    pub fn root_snapshot(&self) -> u64 {
+        self.root_snapshot
     }
 
     pub fn snapshot_count(&self) -> u64 {

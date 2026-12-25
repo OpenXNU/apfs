@@ -51,6 +51,7 @@ pub(crate) enum ObjectType {
 
 pub(crate) const PHYSICAL: u32 = 0x4000_0000;
 pub(crate) const EPHEMERAL: u32 = 0x8000_0000;
+pub(crate) const ENCRYPTED: u32 = 0x1000_0000;
 const STORAGE_MASK: u32 = 0xc000_0000;
 
 pub(crate) fn is_physical(object_type: u32) -> bool {
