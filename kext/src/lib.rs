@@ -13,6 +13,7 @@ use apfs::{
     WriteError,
 };
 
+const EPERM: c_int = 1;
 const ENOENT: c_int = 2;
 const EIO: c_int = 5;
 const ENOMEM: c_int = 12;
@@ -663,12 +664,22 @@ pub unsafe extern "C" fn apfs_clone(
     made: *mut u64,
 ) -> c_int {
     let mut clone = || {
-        let (directory, name) = to.get()?;
         let volume = target.change()?;
+        let (directory, name) = to.get()?;
         fs.clone_file(volume, id, directory, name, now)
             .map_err(errno)
     };
     status(clone().map(|id| unsafe { *made = id }))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_remove_tree(fs: &mut Fs, target: &Target, place: &Place, now: u64) -> c_int {
+    let mut remove = || {
+        let (directory, name) = place.get()?;
+        let volume = target.change()?;
+        fs.remove_tree(volume, directory, name, now).map_err(errno)
+    };
+    status(remove())
 }
 
 /// # Safety

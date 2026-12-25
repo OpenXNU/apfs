@@ -149,6 +149,15 @@ fn small_changes_stay_consistent() {
     assert_eq!(fs.volume(0).unwrap().read_link(copy).unwrap(), "dir/file");
     step(&mut fs, "cloned link");
     fs.remove(0, 2, "link copy", false, NOW).unwrap();
+    let source = fs.volume(0).unwrap().lookup(2, "dir").unwrap().inode;
+    let top = fs.clone_file(0, source, 2, "dir copy", NOW).unwrap();
+    assert_eq!(fs.volume(0).unwrap().read_dir(top).unwrap().count(), 0);
+    step(&mut fs, "cloned directory");
+    fs.clone_file(0, id, top, "file", NOW).unwrap();
+    let below = fs.create(0, top, "below", &file(0o040755), NOW).unwrap();
+    fs.create(0, below, "leaf", &file(0o100644), NOW).unwrap();
+    step(&mut fs, "filled directory");
+    fs.remove_tree(0, 2, "dir copy", NOW).unwrap();
     fs.create(0, 2, "fifo", &file(0o010644), NOW).unwrap();
     let device = NewFile {
         device: 0x0300_0005,

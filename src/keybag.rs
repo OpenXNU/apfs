@@ -7,7 +7,8 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::block::{
-    array_at, checksum_valid, finish, owned_str, put_u16, put_u32, u16_at, u32_at, u64_at, zeroed,
+    array_at, checksum_valid, finish, owned_str, put, put_u16, put_u32, u16_at, u32_at, u64_at,
+    zeroed,
 };
 use crate::crypto::{Xts, first_unit};
 use crate::{Container, Device, Error, Result};
@@ -137,10 +138,11 @@ impl Keybag {
         for entry in &self.entries {
             let end = at + ENTRY_HEADER + entry.data.len();
             let space = data.get_mut(at..end).ok_or(BAD)?;
-            space[..16].copy_from_slice(&entry.user);
+            put(space, 0, entry.user)?;
             put_u16(space, 16, entry.kind)?;
             put_u16(space, 18, entry.data.len() as u16)?;
-            space[ENTRY_HEADER..].copy_from_slice(&entry.data);
+            let (_, value) = space.split_at_mut_checked(ENTRY_HEADER).ok_or(BAD)?;
+            value.copy_from_slice(&entry.data);
             at = end.next_multiple_of(16);
         }
         finish(&mut data, 0, xid, self.kind, 0)?;
@@ -284,9 +286,8 @@ fn wrap(
     append(&mut fields, tag::FLAGS, &flags);
     append(&mut fields, tag::DATA, &wrapped);
     if let Some(salt) = salt {
-        let rounds = ROUNDS.to_be_bytes();
-        let skip = ROUNDS.leading_zeros() as usize / 8;
-        append(&mut fields, tag::ROUNDS, &rounds[skip..]);
+        let [_, rounds @ ..] = ROUNDS.to_be_bytes();
+        append(&mut fields, tag::ROUNDS, &rounds);
         append(&mut fields, tag::SALT, salt);
     }
     let mut inner = Vec::new();

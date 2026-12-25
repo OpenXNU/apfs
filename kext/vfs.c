@@ -10,6 +10,7 @@
 #include <sys/errno.h>
 #include <sys/mount.h>
 #include <sys/fcntl.h>
+#include <sys/kauth.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/stat.h>
@@ -1154,6 +1155,220 @@ op_mknod(struct vnop_mknod_args *ap)
 	return create_node(ap->a_dvp, ap->a_vpp, ap->a_cnp, ap->a_vap, type, NULL);
 }
 
+#define CLONE_BATCH 32
+#define STOPPING_SIGNALS (sigmask(SIGKILL) | sigmask(SIGINT) | sigmask(SIGTERM))
+#define CLONE_RIGHTS (KAUTH_VNODE_READ_DATA | KAUTH_VNODE_READ_ATTRIBUTES | KAUTH_VNODE_READ_EXTATTRIBUTES | \
+    KAUTH_VNODE_READ_SECURITY)
+
+struct clone_entry {
+	uint64_t id;
+	uint8_t kind;
+	uint8_t len;
+	char name[256];
+};
+
+struct clone_batch {
+	uint64_t position;
+	uint32_t count;
+	bool full;
+	struct clone_entry entries[CLONE_BATCH];
+};
+
+/* A directory whose contents still have to be copied. */
+struct clone_dir {
+	struct clone_dir *next;
+	uint64_t source;
+	uint64_t target;
+};
+
+struct clone_job {
+	struct volume *volume;
+	struct vnop_clonefile_args *args;
+	struct vnode_attr parent;
+	struct clone_dir *pending;
+};
+
+static bool
+batch_entry(void *context, const char *name, size_t len, uint64_t id, uint8_t kind, uint64_t next)
+{
+	struct clone_batch *batch = context;
+	if (batch->count == CLONE_BATCH || len >= sizeof(batch->entries[0].name)) {
+		batch->full = true;
+		return false;
+	}
+	struct clone_entry *entry = &batch->entries[batch->count++];
+	entry->id = id;
+	entry->kind = kind;
+	entry->len = (uint8_t)len;
+	memcpy(entry->name, name, len);
+	batch->position = next;
+	return true;
+}
+
+static int
+clone_later(struct clone_job *job, uint64_t source, uint64_t target)
+{
+	struct clone_dir *dir = IOMalloc(sizeof(*dir));
+	if (dir == NULL) {
+		return ENOMEM;
+	}
+	*dir = (struct clone_dir){ .next = job->pending, .source = source, .target = target };
+	job->pending = dir;
+	return 0;
+}
+
+/* The system decides about reading the source and who owns the copy. */
+static int
+authorize_clone(struct clone_job *job, vnode_t vp, struct vnode_attr *va)
+{
+	struct vnop_clonefile_args *ap = job->args;
+	mount_t mp = vnode_mount(vp);
+	int error = vnode_authorize(vp, NULLVP, CLONE_RIGHTS, ap->a_context);
+	if (error) {
+		return error;
+	}
+	error = ap->a_dir_clone_authorizer(va, 0, NULL, vp, mp, OP_VATTR_SETUP, ap->a_flags, ap->a_context, NULL);
+	if (error) {
+		return error;
+	}
+	VATTR_CLEAR_ACTIVE(va, va_acl);
+	error = vnode_getattr(vp, va, ap->a_context);
+	if (error == 0) {
+		error = ap->a_dir_clone_authorizer(va, CLONE_RIGHTS, &job->parent, vp, mp, OP_AUTHORIZE,
+		    ap->a_flags, ap->a_context, NULL);
+	}
+	ap->a_dir_clone_authorizer(va, 0, NULL, vp, mp, OP_VATTR_CLEANUP, ap->a_flags, ap->a_context, NULL);
+	return error;
+}
+
+static int
+clone_entry(struct clone_job *job, uint64_t directory, const struct clone_entry *entry)
+{
+	struct volume *volume = job->volume;
+	struct apfs_place place = { .directory = directory, .name = entry->name, .len = entry->len };
+	struct vnode_attr va;
+	uint64_t id;
+	vnode_t vp;
+
+	if (entry->kind != DT_REG && entry->kind != DT_DIR && entry->kind != DT_LNK) {
+		return ENOTSUP;
+	}
+	int error = get_vnode(volume, vnode_mount(job->args->a_dvp), entry->id, NULLVP, NULL, &vp);
+	if (error) {
+		return error;
+	}
+	VATTR_INIT(&va);
+	error = authorize_clone(job, vp, &va);
+	if (error == 0 && entry->kind == DT_REG) {
+		push_pages(vp, 0, ((struct node *)vnode_fsnode(vp))->attributes.size);
+	}
+	if (error == 0) {
+		struct apfs_changes changes = {
+			.set = APFS_SET_UID | APFS_SET_GID | APFS_SET_FLAGS,
+			.uid = va.va_uid,
+			.gid = va.va_gid,
+			.flags = va.va_flags,
+		};
+		struct apfs_fs *fs = enter(volume);
+		error = apfs_clone(fs, &volume->target, entry->id, &place, apfs_now(), &id);
+		if (error == 0) {
+			error = apfs_set_attributes(fs, &volume->target, id, &changes, apfs_now());
+		}
+		leave(volume, error);
+	}
+	vnode_put(vp);
+	if (error == 0 && entry->kind == DT_DIR) {
+		error = clone_later(job, entry->id, id);
+	}
+	return error;
+}
+
+static int
+clone_contents(struct clone_job *job)
+{
+	struct volume *volume = job->volume;
+	struct clone_batch *batch = IOMalloc(sizeof(*batch));
+	int error = batch == NULL ? ENOMEM : 0;
+
+	while (job->pending != NULL) {
+		struct clone_dir *dir = job->pending;
+		job->pending = dir->next;
+		uint64_t position = 0;
+		bool more = error == 0;
+		while (more && error == 0) {
+			batch->count = 0;
+			batch->full = false;
+			struct apfs_fs *fs = enter(volume);
+			error = leave(volume, apfs_read_dir(fs, &volume->target, dir->source, position, batch_entry, batch));
+			for (uint32_t i = 0; error == 0 && i < batch->count; i++) {
+				error = proc_issignal(vfs_context_pid(job->args->a_context), STOPPING_SIGNALS) ? EINTR :
+				    clone_entry(job, dir->target, &batch->entries[i]);
+			}
+			more = batch->full;
+			position = batch->position;
+			if (more && batch->count == 0) {
+				error = ENAMETOOLONG;
+			}
+		}
+		IOFree(dir, sizeof(*dir));
+	}
+	if (batch != NULL) {
+		IOFree(batch, sizeof(*batch));
+	}
+	return error;
+}
+
+static int
+clone_directory(struct vnop_clonefile_args *ap, uint64_t *id)
+{
+	struct node *node = vnode_fsnode(ap->a_fvp);
+	struct volume *volume = node->volume;
+	struct apfs_place place = place_of(ap->a_dvp, ap->a_cnp);
+	struct clone_job job = { .volume = volume, .args = ap };
+
+	if (ap->a_dir_clone_authorizer == NULL) {
+		return ENOTSUP;
+	}
+	for (uint64_t above = place.directory; above != ROOT_ID;) {
+		struct apfs_attributes attributes;
+		struct apfs_inode *inode;
+		if (above == node->attributes.id) {
+			return EINVAL;
+		}
+		struct apfs_fs *fs = enter(volume);
+		int error = apfs_inode_open(fs, &volume->target, above, &attributes, &inode);
+		if (error == 0) {
+			apfs_inode_close(inode);
+		}
+		leave(volume, error);
+		if (error) {
+			return error;
+		}
+		above = attributes.parent;
+	}
+	VATTR_INIT(&job.parent);
+	VATTR_WANTED(&job.parent, va_gid);
+	VATTR_WANTED(&job.parent, va_flags);
+	int error = vnode_getattr(ap->a_dvp, &job.parent, ap->a_context);
+	if (error) {
+		return error;
+	}
+	struct apfs_fs *fs = enter(volume);
+	error = leave(volume, apfs_clone(fs, &volume->target, node->attributes.id, &place, apfs_now(), id));
+	if (error) {
+		return error;
+	}
+	error = clone_later(&job, node->attributes.id, *id);
+	if (error == 0) {
+		error = clone_contents(&job);
+	}
+	if (error) {
+		fs = enter(volume);
+		leave(volume, apfs_remove_tree(fs, &volume->target, &place, apfs_now()));
+	}
+	return error;
+}
+
 static int
 op_clonefile(struct vnop_clonefile_args *ap)
 {
@@ -1166,14 +1381,19 @@ op_clonefile(struct vnop_clonefile_args *ap)
 	if (!volume->writable) {
 		return EROFS;
 	}
-	if (!vnode_isreg(ap->a_fvp) && !vnode_islnk(ap->a_fvp)) {
+	int error = 0;
+	if (vnode_isdir(ap->a_fvp)) {
+		error = clone_directory(ap, &id);
+	} else if (!vnode_isreg(ap->a_fvp) && !vnode_islnk(ap->a_fvp)) {
 		return ENOTSUP;
 	}
 	if (vnode_isreg(ap->a_fvp)) {
 		push_pages(ap->a_fvp, 0, node->attributes.size);
 	}
 	struct apfs_fs *fs = enter(volume);
-	int error = apfs_clone(fs, &volume->target, node->attributes.id, &place, apfs_now(), &id);
+	if (!vnode_isdir(ap->a_fvp)) {
+		error = apfs_clone(fs, &volume->target, node->attributes.id, &place, apfs_now(), &id);
+	}
 	if (error == 0) {
 		error = refresh(dir);
 	}

@@ -129,8 +129,10 @@ int apfs_xattrs(const struct apfs_fs *fs, const struct apfs_target *target, uint
 
 int apfs_create(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *place,
     const struct apfs_changes *file, const char *link, size_t link_len, uint64_t now, uint64_t *id);
+/* A directory is copied without its contents. */
 int apfs_clone(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const struct apfs_place *to,
     uint64_t now, uint64_t *made);
+int apfs_remove_tree(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *place, uint64_t now);
 int apfs_remove(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *place, uint64_t now);
 int apfs_reclaim(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t now);
 int apfs_reclaim_all(struct apfs_fs *fs, const struct apfs_target *target, uint64_t now);

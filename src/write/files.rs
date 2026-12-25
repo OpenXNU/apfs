@@ -250,6 +250,33 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(id)
     }
 
+    /// Removes a directory with everything in it.
+    pub fn remove_tree(
+        &mut self,
+        volume: usize,
+        directory: u64,
+        name: &str,
+        now: u64,
+    ) -> Result<()> {
+        let top = self.volume(volume)?.lookup(directory, name)?;
+        let mut path = Vec::from([(directory, top)]);
+        while let Some((parent, last)) = path.last() {
+            let inside = if last.kind == FileKind::Directory {
+                let mut entries = self.volume(volume)?.read_dir(last.inode)?;
+                entries.next().transpose()?
+            } else {
+                None
+            };
+            if let Some(entry) = inside {
+                path.push((last.inode, entry));
+            } else {
+                self.remove(volume, *parent, &last.name, false, now)?;
+                path.pop();
+            }
+        }
+        Ok(())
+    }
+
     /// Deletes a file whose last name was removed with `keep`.
     pub fn reclaim(&mut self, volume: usize, id: u64, now: u64) -> Result<()> {
         self.begin(volume, now, 0)?;
@@ -505,6 +532,7 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     /// Creates a file that shares its data blocks with another one, or copies a symbolic link.
+    /// Of a directory only an empty copy is made. Access lists are not copied.
     pub fn clone_file(
         &mut self,
         volume: usize,
@@ -516,10 +544,9 @@ impl<D: DeviceMut> Filesystem<D> {
         self.begin(volume, now, 0)?;
         self.check_free_name(volume, directory, name)?;
         let mut source = self.inode_record(volume, id)?;
-        match source.mode()? >> 12 {
-            8 | 10 => {}
-            4 => return Err(Error::IsDirectory),
-            _ => return Err(Error::InvalidName),
+        let is_directory = source.is_dir()?;
+        if !matches!(source.mode()? >> 12, 4 | 8 | 10) {
+            return Err(Error::InvalidName);
         }
         self.run(|fs| {
             let new = fs.next_id(volume)?;
@@ -537,13 +564,17 @@ impl<D: DeviceMut> Filesystem<D> {
             }
             source.id = new;
             source.set(InodeRecord::PARENT, directory)?;
-            source.set32(InodeRecord::LINKS, 1)?;
-            source.set(InodeRecord::CHANGED, now)?;
+            source.set32(InodeRecord::LINKS, u32::from(!is_directory))?;
+            source.set(InodeRecord::CHANGED, fs.now)?;
+            source.set_internal(HAS_SECURITY, false)?;
             source.set_name(name);
             fs.put_inode(volume, &source)?;
             let mut names = Vec::new();
             for name in fs.volume(volume)?.xattrs(id)? {
-                names.push(name?);
+                let name = name?;
+                if name != SECURITY {
+                    names.push(name);
+                }
             }
             for name in names {
                 let raw = named_key(id, RecordKey::XATTR, &name);
@@ -553,7 +584,7 @@ impl<D: DeviceMut> Filesystem<D> {
                 let owned = u16_at(&old, 0)? & XATTR_OWNED;
                 fs.put_xattr(volume, new, &name, &data, owned)?;
             }
-            let entry = EntryRecord::new(new, now, source.mode()?);
+            let entry = EntryRecord::new(new, fs.now, source.mode()?);
             fs.put_entry(volume, directory, name, &entry)?;
             fs.touch_directory(volume, directory, 1)?;
             fs.add(volume, counter(source.mode()?), 1)?;
