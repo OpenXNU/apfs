@@ -19,6 +19,8 @@ const MAPPING_SIZE: usize = 40;
 const LAST_MAP: u32 = 1;
 /// Sequential inserts, empty leaves are allowed, and children are ephemeral.
 const QUEUE_FLAGS: u32 = 0xe;
+/// Space for one entry of a free queue, with its share of the headers.
+const QUEUE_ENTRY: usize = 36;
 
 pub(super) type Run = (u64, u64);
 
@@ -150,6 +152,7 @@ pub(super) struct Space {
     pool_queue: Queue,
     pool_bitmap: Bitmap,
     pool_dirty: bool,
+    dirty_chunks: usize,
     fresh: BTreeMap<u64, u64>,
     retired: Vec<Run>,
     cursor: u64,
@@ -307,6 +310,7 @@ impl Space {
             pool_bitmap,
             pool_queue,
             pool_dirty: false,
+            dirty_chunks: 0,
             block_size: block as u64,
             fresh: BTreeMap::new(),
             retired: Vec::new(),
@@ -328,6 +332,14 @@ impl Space {
     pub fn is_crowded(&self) -> bool {
         let limit = u16_at(&self.raw, MAIN_QUEUE + 24).unwrap_or(1);
         self.queue.runs.len() * 40 > usize::from(limit) * self.block_size as usize / 2
+            || self.dirty_chunks + self.dirty_chunks.min(self.infos.len()) > self.pool_queue_room()
+    }
+
+    /// Number of entries that surely fit in the nodes the queue of the internal pool may use.
+    fn pool_queue_room(&self) -> usize {
+        let limit = u16_at(&self.raw, POOL_QUEUE + 24).unwrap_or(1);
+        let leaves = usize::from(limit).saturating_sub(1).max(1);
+        leaves * (self.block_size as usize / QUEUE_ENTRY)
     }
 
     pub fn is_fresh(&self, block: u64) -> bool {
@@ -394,7 +406,7 @@ impl Space {
             let len = left.min(size - at % size);
             let bitmap = chunk.bitmap.as_mut().ok_or(Error::Failed)?;
             bitmap.set((at % size, len), used)?;
-            chunk.dirty = true;
+            let newly_dirty = !core::mem::replace(&mut chunk.dirty, true);
             if used {
                 chunk.free -= len as u32;
                 self.free -= len;
@@ -402,6 +414,7 @@ impl Space {
                 chunk.free += len as u32;
                 self.free += len;
             }
+            self.dirty_chunks += usize::from(newly_dirty);
             at += len;
             left -= len;
         }
@@ -721,7 +734,7 @@ impl Space {
             self.mark(container, run, false)?;
         }
         if let Some(last) = xid.checked_sub(1) {
-            let dirty = self.chunks.iter().filter(|chunk| chunk.dirty).count() as u64;
+            let dirty = self.dirty_chunks as u64;
             while self.pool_free < 2 * dirty + self.infos.len() as u64 {
                 let Some(oldest) = self.pool_queue.oldest().filter(|oldest| *oldest <= last) else {
                     break;
@@ -730,6 +743,13 @@ impl Space {
             }
         }
         self.write_chunks(container, xid)?;
+        self.dirty_chunks = 0;
+        while self.pool_queue.runs.len() > self.pool_queue_room() {
+            let Some(oldest) = self.pool_queue.oldest().filter(|oldest| *oldest < xid) else {
+                break;
+            };
+            self.pool_release(oldest)?;
+        }
         if self.pool_dirty {
             self.write_pool(container, xid)?;
         }

@@ -877,6 +877,46 @@ fn fills_up_and_empties() {
     assert!(fs.free_blocks() + 100 > before);
 }
 
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn many_commits_keep_the_free_queues_small() {
+    let path = std::env::temp_dir().join(format!("apfs-write-queues-{}", std::process::id()));
+    let image = Image { path };
+    let disk = fs::File::create_new(&image.path).unwrap();
+    disk.set_len(16 << 30).unwrap();
+    let run = |tool: &str, options: &[&str]| {
+        let tool = std::env::var(tool).unwrap();
+        let output = Command::new(tool)
+            .args(options)
+            .arg(&image.path)
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&text)
+        );
+    };
+    run("MKAPFS", &[]);
+    let open = || {
+        let options = fs::File::options().read(true).write(true).open(&image.path);
+        OnFile(options.unwrap())
+    };
+    let mut fs = Filesystem::open(open()).unwrap();
+    for number in 0..400 {
+        let name = format!("file {number}");
+        let id = fs.create(0, 2, &name, &file(0o100644), NOW).unwrap();
+        fs.write(0, id, 0, &[7; 5000], NOW).unwrap();
+        fs.commit().unwrap();
+        if number % 100 == 99 {
+            fs.close().unwrap();
+            run("APFSCK", &["-cuw"]);
+            fs = Filesystem::open(open()).unwrap();
+        }
+    }
+}
+
 struct OnFile(fs::File);
 
 impl Device for OnFile {
