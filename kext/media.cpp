@@ -20,6 +20,7 @@
 enum {
 	ROLE_SYSTEM = 0x0001,
 	ROLE_PREBOOT = 0x0010,
+	ROLE_DATA = 0x0040,
 };
 
 enum {
@@ -109,7 +110,7 @@ public:
 	bool publish(uint32_t index);
 	int create(const struct create_request *request, uint32_t *index);
 	int role(uint32_t index, uint16_t *role);
-	int find(uint16_t role, uint32_t *index, uint32_t *dev, char *name, size_t size);
+	int find(uint16_t role, const uint8_t *group, uint32_t *index, uint32_t *dev, char *name, size_t size);
 	OSDictionary *copy_space();
 };
 
@@ -599,8 +600,10 @@ AppleAPFSContainer::role(uint32_t index, uint16_t *role)
 }
 
 int
-AppleAPFSContainer::find(uint16_t role, uint32_t *index, uint32_t *dev, char *name, size_t size)
+AppleAPFSContainer::find(uint16_t role, const uint8_t *group, uint32_t *index, uint32_t *dev, char *name, size_t size)
 {
+	static const uint8_t none[16] = {};
+	bool grouped = (role == ROLE_SYSTEM || role == ROLE_DATA) && memcmp(group, none, sizeof(none)) != 0;
 	int error = ENOENT;
 	IOLockLock(lock);
 	for (unsigned i = 0; error != 0 && i < volumes->getCount(); i++) {
@@ -608,6 +611,9 @@ AppleAPFSContainer::find(uint16_t role, uint32_t *index, uint32_t *dev, char *na
 		OSNumber *major = OSDynamicCast(OSNumber, volume->getProperty(kIOBSDMajorKey));
 		OSNumber *minor = OSDynamicCast(OSNumber, volume->getProperty(kIOBSDMinorKey));
 		OSString *device = OSDynamicCast(OSString, volume->getProperty(kIOBSDNameKey));
+		if (grouped && memcmp(volume->info.group, group, sizeof(none)) != 0) {
+			continue;
+		}
 		if (volume->info.role == role && major != NULL && minor != NULL && device != NULL) {
 			*index = volume->info.index;
 			*dev = (uint32_t)makedev(major->unsigned32BitValue(), minor->unsigned32BitValue());
@@ -820,9 +826,10 @@ apfs_media_hold(struct apfs_container *shared)
 }
 
 extern "C" int
-apfs_media_find(struct apfs_container *shared, uint16_t role, uint32_t *index, uint32_t *dev, char *name, size_t size)
+apfs_media_find(struct apfs_container *shared, uint16_t role, const uint8_t group[16], uint32_t *index, uint32_t *dev,
+    char *name, size_t size)
 {
-	return ((AppleAPFSContainer *)shared->owner)->find(role, index, dev, name, size);
+	return ((AppleAPFSContainer *)shared->owner)->find(role, group, index, dev, name, size);
 }
 
 extern "C" void

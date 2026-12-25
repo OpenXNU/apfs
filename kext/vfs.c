@@ -42,6 +42,15 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define MAX_XATTR (64 * 1024 * 1024)
 #define LIST_SIZE (32 * 1024)
 
+/* What libignition, launchd and others pass to ask for the device of a volume. */
+struct role_request {
+	uint16_t options;
+	uint16_t role;
+	char device[256];
+};
+
+#define IOC_GET_DEV_BY_ROLE _IOWR('J', 80, struct role_request)
+
 struct volume {
 	struct volume *next;
 	mount_t mount;
@@ -1626,10 +1635,28 @@ op_pathconf(struct vnop_pathconf_args *ap)
 }
 
 static int
+device_by_role(struct volume *volume, struct role_request *request)
+{
+	uint32_t index, dev;
+	char name[32];
+	if (volume->container == &volume->own) {
+		return ENOTSUP;
+	}
+	int error = apfs_media_find(volume->container, request->role, volume->info.group, &index, &dev, name,
+	    sizeof(name));
+	if (error == 0) {
+		snprintf(request->device, sizeof(request->device), "/dev/%s", name);
+	}
+	return error;
+}
+
+static int
 op_ioctl(struct vnop_ioctl_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
 	switch (ap->a_command) {
+	case IOC_GET_DEV_BY_ROLE:
+		return device_by_role(node->volume, (struct role_request *)ap->a_data);
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
 		return commit(node->volume, false);
@@ -2001,7 +2028,7 @@ mount_role(mount_t mp, const fs_role_mount_args_t *args)
 	if (role == 0 || from->container == &from->own) {
 		return ENOTSUP;
 	}
-	int error = apfs_media_find(from->container, role, &target.index, &dev, name, sizeof(name));
+	int error = apfs_media_find(from->container, role, from->info.group, &target.index, &dev, name, sizeof(name));
 	if (error == 0) {
 		error = mount_related(mp, from, target, (int32_t)dev, !vfs_isrdonly(mp));
 	}

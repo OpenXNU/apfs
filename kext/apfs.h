@@ -158,9 +158,9 @@ uint64_t apfs_now(void);
 struct apfs_container *apfs_media_retain(uint32_t dev, uint32_t *index);
 void apfs_media_hold(struct apfs_container *container);
 void apfs_media_release(struct apfs_container *container);
-/* The device number and name of the volume with a role. */
-int apfs_media_find(struct apfs_container *container, uint16_t role, uint32_t *index, uint32_t *dev, char *name,
-    size_t size);
+/* The volume with a role. System and data volumes have to be in the group, unless it is zero. */
+int apfs_media_find(struct apfs_container *container, uint16_t role, const uint8_t group[16], uint32_t *index,
+    uint32_t *dev, char *name, size_t size);
 
 #ifdef __cplusplus
 }
