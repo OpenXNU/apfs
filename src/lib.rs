@@ -30,8 +30,9 @@ pub use block::{Device, DeviceMut, ReadError, WriteError};
 pub use container::Container;
 pub use error::{Error, Result};
 pub use file::{DirEntry, FileKind, Inode, ReadDir, Xattrs};
+pub use keybag::{RECOVERY_USER, Random};
 pub use seal::SealReport;
 pub use volume::{Snapshot, Snapshots, Volume};
-pub use write::{Attributes, Filesystem, NewFile, NewVolume, Overlay};
+pub use write::{Attributes, Filesystem, NewFile, NewSecret, NewVolume, Overlay};
 
 pub const ROOT_INODE: u64 = 2;

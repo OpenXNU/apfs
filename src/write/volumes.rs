@@ -1,10 +1,11 @@
 use super::edit::{Edit, Target};
 use super::node::Order;
 use super::records::{EntryRecord, InodeRecord, entry_key, key};
+use super::streams::SOFTWARE_KEY;
 use super::{Filesystem, MAX_VOLUME_NAME, Owner, VolumeState, WRITER};
 use crate::block::{ObjectType, PHYSICAL, put, put_u16, put_u32, put_u64, u32_at, u64_at, zeroed};
-use crate::volume::RecordKey;
-use crate::{DeviceMut, Error, ROOT_INODE, Result};
+use crate::volume::{ONE_KEY, RecordKey, UNENCRYPTED};
+use crate::{DeviceMut, Error, ROOT_INODE, Random, Result};
 
 const PRIVATE_DIR: u64 = 3;
 const FIRST_FREE_ID: u64 = 16;
@@ -14,6 +15,10 @@ const ROLE_SYSTEM: u16 = 1;
 const TREE: u32 = ObjectType::TreeRoot as u32;
 const HARDLINK_MAP: u64 = 0x2;
 const VOLUME_GROUP: u64 = 0x10;
+/// One user of software encryption, format 5, protection class 3, key revision 1.
+const SOFTWARE_STATE: [u8; 24] = [
+    1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
+];
 
 pub struct NewVolume<'a> {
     pub name: &'a str,
@@ -21,6 +26,15 @@ pub struct NewVolume<'a> {
     pub uuid: [u8; 16],
     pub group: [u8; 16],
     pub case_sensitive: bool,
+    /// Makes the volume encrypted.
+    pub secret: Option<NewSecret<'a>>,
+}
+
+pub struct NewSecret<'a> {
+    pub secret: &'a [u8],
+    /// The volume's own number stands for the first user.
+    pub user: [u8; 16],
+    pub random: Random,
 }
 
 impl<D: DeviceMut> Filesystem<D> {
@@ -58,7 +72,12 @@ impl<D: DeviceMut> Filesystem<D> {
         let first = FIRST_FREE_ID + if system { SYSTEM_IDS } else { 0 };
         put_u64(&mut data, 176, first)?;
         put(&mut data, 240, new.uuid)?;
-        put_u64(&mut data, 264, 1)?;
+        let encrypted = new.secret.is_some();
+        put_u64(
+            &mut data,
+            264,
+            if encrypted { ONE_KEY } else { UNENCRYPTED },
+        )?;
         data.get_mut(272..272 + WRITER.len())
             .ok_or(Error::Failed)?
             .copy_from_slice(WRITER);
@@ -79,6 +98,9 @@ impl<D: DeviceMut> Filesystem<D> {
             map,
             dirty: true,
         });
+        if let Some(secret) = &new.secret {
+            self.create_key(oid, new.uuid, secret)?;
+        }
         let owner = Owner::Volume(index);
         let mut target = Target {
             root: 0,
@@ -109,6 +131,10 @@ impl<D: DeviceMut> Filesystem<D> {
             )?;
             let val = EntryRecord::new(id, now, 0o40755).encode();
             self.edit_records(index, &entry, Edit::Insert(&val))?;
+        }
+        if encrypted {
+            let state = key(SOFTWARE_KEY, RecordKey::CRYPTO_STATE);
+            self.edit_records(index, &state, Edit::Insert(&SOFTWARE_STATE))?;
         }
         put_u64(&mut self.superblock, 184 + slot * 8, oid)?;
         self.container.volumes.push(oid);

@@ -6,11 +6,12 @@ use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use apfs::{
     Attributes, Container, Device, DeviceMut, DirEntry, Error, FileKind, Filesystem, NewFile,
-    NewVolume, ReadError, Volume, WriteError,
+    NewSecret, NewVolume, RECOVERY_USER, ReadError, Volume, WriteError,
 };
 
 const NOW: u64 = 1_800_000_000_000_000_000;
@@ -211,6 +212,7 @@ fn volumes_and_snapshots_stay_consistent() {
         uuid: [3; 16],
         group: [0; 16],
         case_sensitive: false,
+        secret: None,
     };
     let volume = fs.create_volume(&new, NOW).unwrap();
     fs.close().unwrap();
@@ -821,7 +823,7 @@ fn stream_field(node: &[u8], fields: usize) -> Option<usize> {
 }
 
 /// Turns the metadata of the test image into that of an unencrypted volume for the checker.
-fn without_encryption(disk: &RefCell<Vec<u8>>) -> RefCell<Vec<u8>> {
+fn without_encryption(disk: &RefCell<Vec<u8>>, volume_key: &[u8]) -> RefCell<Vec<u8>> {
     let mut data = disk.borrow().clone();
     let mut nodes = Vec::new();
     let uuid = [&data[72..88], &data[72..88]].concat();
@@ -859,7 +861,7 @@ fn without_encryption(disk: &RefCell<Vec<u8>>) -> RefCell<Vec<u8>> {
     for number in nodes {
         let node = &mut data[number * 4096..][..4096];
         let old = node.to_vec();
-        decrypt_block(&TEST_KEY, number, node);
+        decrypt_block(volume_key, number, node);
         if !is_node(node, 0x0e) {
             node.copy_from_slice(&old);
             continue;
@@ -910,10 +912,10 @@ fn changes_an_encrypted_container() {
     };
     let open = || {
         let mut fs = Filesystem::open(Disk(&disk)).unwrap();
-        fs.unlock(0, b"apfs-TEST").unwrap();
+        fs.unlock(0, None, b"apfs-TEST").unwrap();
         fs
     };
-    image.check(&without_encryption(&disk), "encrypted before");
+    image.check(&without_encryption(&disk, &TEST_KEY), "encrypted before");
 
     let mut fs = Filesystem::open(Disk(&disk)).unwrap();
     assert!(matches!(
@@ -922,7 +924,7 @@ fn changes_an_encrypted_container() {
     ));
     let made = fs.create(0, 2, "file", &file(0o100644), NOW);
     assert_eq!(made, Err(Error::Locked));
-    assert_eq!(fs.unlock(0, b"apfs-test"), Err(Error::WrongSecret));
+    assert_eq!(fs.unlock(0, None, b"apfs-test"), Err(Error::WrongSecret));
     assert_eq!(fs.volume(0).unwrap().check_supported(), Err(Error::Locked));
 
     let mut fs = open();
@@ -936,7 +938,7 @@ fn changes_an_encrypted_container() {
     fs.create_snapshot(0, "one", NOW).unwrap();
     fs.write(0, id, 1010, b"is", NOW).unwrap();
     fs.close().unwrap();
-    image.check(&without_encryption(&disk), "encrypted write");
+    image.check(&without_encryption(&disk, &TEST_KEY), "encrypted write");
     for text in [&secret[..], b"secret name"] {
         assert!(!disk.borrow().windows(text.len()).any(|part| part == text));
     }
@@ -970,7 +972,7 @@ fn changes_an_encrypted_container() {
         );
         fs.close().unwrap();
         image.check(
-            &without_encryption(&disk),
+            &without_encryption(&disk, &TEST_KEY),
             &format!("encrypted round {round}"),
         );
         fs = open();
@@ -979,6 +981,112 @@ fn changes_an_encrypted_container() {
             "round {round}"
         );
     }
+}
+
+/// Not random at all, so that the test knows the keys.
+fn count_up(buf: &mut [u8]) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    for part in buf.chunks_mut(8) {
+        let next = NEXT.fetch_add(1, Ordering::Relaxed).to_le_bytes();
+        part.copy_from_slice(&next[..part.len()]);
+    }
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn passwords_can_be_changed() {
+    let (image, disk) = Image::new("passwords", 1100, &["-L", "First"]);
+    fn secret(user: [u8; 16], secret: &[u8]) -> NewSecret<'_> {
+        NewSecret {
+            secret,
+            user,
+            random: count_up,
+        }
+    }
+    let new = NewVolume {
+        name: "Secret",
+        role: 0,
+        uuid: [7; 16],
+        group: [0; 16],
+        case_sensitive: false,
+        secret: Some(secret([7; 16], b"first")),
+    };
+    let key: Vec<u8> = (1..5_u64).flat_map(u64::to_le_bytes).collect();
+    let check = |what: &str| image.check(&without_encryption(&disk, &key), what);
+    let open = |secret: &[u8]| {
+        let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+        fs.unlock(1, None, secret).map(|()| fs)
+    };
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    assert_eq!(fs.create_volume(&new, NOW), Ok(1));
+    let mut run = Run::new(0x7777_1234, 9000);
+    for round in 0..4 {
+        for _ in 0..120 {
+            run.step(&mut fs, 1);
+        }
+        fs.close().unwrap();
+        check(&format!("new encrypted volume {round}"));
+        assert!(matches!(open(b"second"), Err(Error::WrongSecret)));
+        fs = open(b"first").unwrap();
+        assert!(read_volume(&fs.volume(1).unwrap()) == run.model);
+    }
+
+    let place = |data: &[u8]| word(data, 1296) as usize * 4096;
+    let old = place(&disk.borrow());
+    let wrong = fs.set_secret(1, b"wrong", &secret([7; 16], b"second"), NOW);
+    assert_eq!(wrong, Err(Error::WrongSecret));
+    assert_eq!(
+        fs.remove_secret(1, b"first", &[7; 16], NOW),
+        Err(Error::LastSecret)
+    );
+    fs.set_secret(1, b"first", &secret([7; 16], b"second"), NOW)
+        .unwrap();
+    fs.set_secret_hint(1, &[7; 16], Some("not the first"), NOW)
+        .unwrap();
+    fs.close().unwrap();
+    check("changed password");
+    assert_ne!(place(&disk.borrow()), old);
+    assert!(disk.borrow()[old..old + 4096].iter().all(|byte| *byte == 0));
+    assert!(matches!(open(b"first"), Err(Error::WrongSecret)));
+
+    let mut fs = open(b"second").unwrap();
+    let recovery = b"AAAA-BBBB-CCCC-DDDD-EEEE-FFFF";
+    fs.set_secret(1, b"second", &secret(RECOVERY_USER, recovery), NOW)
+        .unwrap();
+    for number in 0..12 {
+        fs.set_secret(1, recovery, &secret([number; 16], &[number; 9]), NOW)
+            .unwrap();
+    }
+    let mut add = |number| fs.set_secret(1, recovery, &secret([number; 16], b"more"), NOW);
+    assert_eq!(
+        (12..40).find_map(|number| add(number).err()),
+        Some(Error::NoSpace)
+    );
+    for user in fs.secret_users(1).unwrap() {
+        if (12..40).contains(&user[0]) && user == [user[0]; 16] {
+            fs.remove_secret(1, recovery, &user, NOW).unwrap();
+        }
+    }
+    fs.close().unwrap();
+    check("many users");
+    assert_eq!(fs.secret_users(1).unwrap().len(), 13);
+    assert_eq!(
+        fs.secret_hint(1, &[7; 16]).unwrap().as_deref(),
+        Some("not the first")
+    );
+    assert_eq!(
+        fs.check_secret(1, Some(&[8; 16]), &[9; 9]),
+        Err(Error::WrongSecret)
+    );
+    fs.check_secret(1, Some(&[9; 16]), &[9; 9]).unwrap();
+    for number in 0..12 {
+        fs.remove_secret(1, recovery, &[number; 16], NOW).unwrap();
+    }
+    fs.close().unwrap();
+    check("one user");
+    assert!(matches!(open(b"second"), Err(Error::WrongSecret)));
+    let fs = open(recovery).unwrap();
+    assert!(read_volume(&fs.volume(1).unwrap()) == run.model);
 }
 
 /// `WRITABLE_IMAGE` is a scratch copy of a container made by macOS.
@@ -1053,6 +1161,7 @@ fn changes_a_container_made_by_macos() {
         uuid: [7; 16],
         group: [0; 16],
         case_sensitive: false,
+        secret: None,
     };
     let volume = fs.create_volume(&new, NOW).unwrap();
     let mut run = Run::new(0x1357_2468, 50_000);

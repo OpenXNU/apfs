@@ -3,6 +3,7 @@ mod files;
 mod node;
 mod overlay;
 mod records;
+mod secrets;
 mod snapshots;
 mod space;
 mod streams;
@@ -18,7 +19,7 @@ use space::{Run, Space};
 
 pub use files::{Attributes, NewFile};
 pub use overlay::Overlay;
-pub use volumes::NewVolume;
+pub use volumes::{NewSecret, NewVolume};
 
 const RESERVED_BLOCKS: u64 = 64;
 const MAX_DIRTY_BLOCKS: usize = 4096;
@@ -52,6 +53,8 @@ pub struct Filesystem<D> {
     now: u64,
     dirty: bool,
     failed: bool,
+    /// Old keybags, which have to be gone from the disk after the next commit.
+    stale: Vec<Run>,
 }
 
 fn load_space<D: DeviceMut>(container: &Container<Overlay<D>>, superblock: &[u8]) -> Result<Space> {
@@ -100,6 +103,7 @@ impl<D: DeviceMut> Filesystem<D> {
             now: 0,
             dirty: false,
             failed: false,
+            stale: Vec::new(),
         })
     }
 
@@ -117,12 +121,6 @@ impl<D: DeviceMut> Filesystem<D> {
             Some(map_root),
             self.container.keys.get(&state.oid),
         )
-    }
-
-    /// Makes an encrypted volume usable with a user's password or the recovery key.
-    pub fn unlock(&mut self, volume: usize, secret: &[u8]) -> Result<()> {
-        self.state(volume)?;
-        self.container.unlock(volume, secret)
     }
 
     /// The key for new blocks of file records and file data.
@@ -300,7 +298,7 @@ impl<D: DeviceMut> Filesystem<D> {
         if !self.dirty {
             return Ok(());
         }
-        let result = self.write_transaction();
+        let result = self.write_transaction().and_then(|()| self.wipe_stale());
         self.failed = result.is_err();
         result
     }

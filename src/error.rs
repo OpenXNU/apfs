@@ -21,6 +21,7 @@ pub enum Error {
     ReadOnly,
     Locked,
     WrongSecret,
+    LastSecret,
     Failed,
 }
 
@@ -43,6 +44,7 @@ impl fmt::Display for Error {
             Self::ReadOnly => f.write_str("read-only volume"),
             Self::Locked => f.write_str("encrypted volume, it needs a password"),
             Self::WrongSecret => f.write_str("wrong password"),
+            Self::LastSecret => f.write_str("the last password of a volume has to stay"),
             Self::Failed => {
                 f.write_str("an earlier change failed, the container has to be reopened")
             }

@@ -18,7 +18,7 @@ pub struct Container<D> {
     pub(crate) omap_root: u64,
     pub(crate) volumes: Vec<u64>,
     pub(crate) keys: BTreeMap<u64, Xts>,
-    keybag: (u64, u64),
+    pub(crate) keybag: (u64, u64),
     uuid: [u8; 16],
 }
 
@@ -124,7 +124,7 @@ impl<D: Device> Container<D> {
             return Ok(());
         }
         volume.check_features()?;
-        let key = keybag::unlock(self, self.keybag, volume.uuid(), secret)?;
+        let key = keybag::unlock(self, volume.uuid(), None, secret)?;
         let oid = *self.volumes.get(index).ok_or(Error::NotFound)?;
         self.keys.insert(oid, key);
         Ok(())

@@ -240,6 +240,7 @@ fn errno(error: Error) -> c_int {
         Error::ReadOnly => EROFS,
         Error::Locked => ENEEDAUTH,
         Error::WrongSecret => EAUTH,
+        Error::LastSecret => EPERM,
         _ => EIO,
     }
 }
@@ -338,7 +339,7 @@ pub unsafe extern "C" fn apfs_unlock(
     len: usize,
 ) -> c_int {
     let secret = unsafe { slice::from_raw_parts(secret, len) };
-    status(fs.unlock(index as usize, secret).map_err(errno))
+    status(fs.unlock(index as usize, None, secret).map_err(errno))
 }
 
 /// Adds a volume with the name, role, numbers and case rule in `info`, and sets its index.
@@ -353,6 +354,7 @@ pub extern "C" fn apfs_create_volume(fs: &mut Fs, info: &mut Info, now: u64) -> 
                 uuid: info.uuid,
                 group: info.group,
                 case_sensitive: !info.case_insensitive,
+                secret: None,
             };
             fs.create_volume(&new, now).map_err(errno)
         }

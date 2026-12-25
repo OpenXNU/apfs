@@ -8,8 +8,8 @@ use crate::tree::{Cursor, Key, Space, Tree};
 use crate::{Container, Device, Error, Result, omap};
 
 const MAGIC: [u8; 4] = *b"APSB";
-const UNENCRYPTED: u64 = 0x1;
-const ONE_KEY: u64 = 0x8;
+pub(crate) const UNENCRYPTED: u64 = 0x1;
+pub(crate) const ONE_KEY: u64 = 0x8;
 
 const CASE_INSENSITIVE: u64 = 0x01;
 const DATALESS_SNAPSHOTS: u64 = 0x02;
@@ -31,6 +31,7 @@ impl RecordKey {
     pub const XATTR: u8 = 4;
     pub const SIBLING: u8 = 5;
     pub const STREAM: u8 = 6;
+    pub const CRYPTO_STATE: u8 = 7;
     pub const EXTENT: u8 = 8;
     pub const DIR_ENTRY: u8 = 9;
     pub const SNAPSHOT_NAME: u8 = 11;

@@ -17,7 +17,7 @@ const KIND_SHIFT: u32 = 60;
 const NEW: u8 = 1;
 const UPDATE: u8 = 2;
 /// The key number of streams on a volume with a single key.
-const SOFTWARE_KEY: u64 = 4;
+pub(super) const SOFTWARE_KEY: u64 = 4;
 const NO_OWNER: u64 = u64::MAX;
 
 #[derive(Clone, Copy)]
