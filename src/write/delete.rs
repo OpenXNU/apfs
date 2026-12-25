@@ -31,6 +31,7 @@ impl<D: DeviceMut> Filesystem<D> {
     /// Removes a volume with its snapshots, which works without its password too.
     /// The other volumes keep their indexes until the container is opened again.
     pub fn delete_volume(&mut self, volume: usize, now: u64) -> Result<()> {
+        self.commit()?;
         self.begin_container(now, 16)?;
         let view = self.volume(volume)?;
         if view.is_sealed() {
@@ -49,17 +50,9 @@ impl<D: DeviceMut> Filesystem<D> {
             if encrypted {
                 fs.drop_key(&uuid)?;
             }
+            fs.space.retire(runs);
             Ok(())
         })?;
-        // A crash after the first round can only leave blocks that nobody uses.
-        for run in runs {
-            if self.space.is_crowded() {
-                self.commit()?;
-                self.space.drain(&self.container, self.xid)?;
-                self.dirty = true;
-            }
-            self.run(|fs| fs.free(Owner::Container, run))?;
-        }
         self.commit()
     }
 

@@ -577,7 +577,6 @@ impl DeviceMut for Logged<'_> {
 #[test]
 #[ignore = "needs MKAPFS and APFSCK"]
 fn survives_power_loss() {
-    const SECTOR: usize = 512;
     let (image, disk) = Image::new("crash", 32, &[]);
     let mut base = disk.borrow().clone();
     let log = RefCell::new(Log::default());
@@ -645,6 +644,208 @@ fn survives_power_loss() {
         start = *end;
     }
     assert!(checked > 200 && seen.len() > 35, "{checked} {}", seen.len());
+}
+
+const SECTOR: usize = 512;
+
+/// A disk with some sectors changed.
+struct Torn<'a> {
+    base: &'a [u8],
+    sectors: RefCell<BTreeMap<usize, [u8; SECTOR]>>,
+}
+
+impl Device for &Torn<'_> {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
+        let start = offset as usize;
+        buf.copy_from_slice(self.base.get(start..start + buf.len()).ok_or(ReadError)?);
+        let (first, last) = (start / SECTOR, (start + buf.len()).div_ceil(SECTOR));
+        for (number, sector) in self.sectors.borrow().range(first..last) {
+            for (at, byte) in (number * SECTOR..).zip(sector) {
+                if let Some(place) = at.checked_sub(start).and_then(|at| buf.get_mut(at)) {
+                    *place = *byte;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl DeviceMut for &Torn<'_> {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), WriteError> {
+        assert!((offset as usize | data.len()).is_multiple_of(SECTOR));
+        let mut sectors = self.sectors.borrow_mut();
+        for (number, sector) in (offset as usize / SECTOR..).zip(data.chunks(SECTOR)) {
+            sectors.insert(number, sector.try_into().unwrap());
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+impl Torn<'_> {
+    /// Runs the check on `file`, which holds the unchanged disk before and after.
+    fn check(&self, file: &fs::File, path: &Path) -> String {
+        let sectors = self.sectors.borrow();
+        for (number, sector) in &*sectors {
+            file.write_all_at(sector, (number * SECTOR) as u64).unwrap();
+        }
+        let tool = std::env::var("APFSCK").expect("APFSCK is not set");
+        let output = Command::new(tool).arg("-cuw").arg(path).output().unwrap();
+        for number in sectors.keys() {
+            let at = number * SECTOR;
+            file.write_all_at(&self.base[at..at + SECTOR], at as u64)
+                .unwrap();
+        }
+        let text = [output.stdout, output.stderr].concat();
+        let text = String::from_utf8_lossy(&text).trim().to_owned();
+        match output.status.success() {
+            true => text,
+            false => format!("{text} (failed)"),
+        }
+    }
+}
+
+fn deletion_survives_power_loss(name: &str, encrypted: bool) {
+    let (image, disk) = Image::new(name, 600, &[]);
+    let new = NewVolume {
+        name: "Doomed",
+        role: 0,
+        uuid: [9; 16],
+        group: [0; 16],
+        case_sensitive: false,
+        secret: encrypted.then_some(NewSecret {
+            secret: b"password",
+            user: [9; 16],
+            random: |buf| buf.fill(7),
+        }),
+    };
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    assert_eq!(fs.create_volume(&new, NOW), Ok(1));
+    for step in 0..2500_u64 {
+        for volume in 0..2 {
+            let name = format!("file {step}");
+            let id = fs.create(volume, 2, &name, &file(0o100644), NOW).unwrap();
+            fs.write(volume, id, 0, &[step as u8 + 1; 4096], NOW)
+                .unwrap();
+        }
+        if step % 1000 == 500 {
+            fs.create_snapshot(1, &format!("snapshot {step}"), NOW)
+                .unwrap();
+        }
+        if step % 100 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    let kept = digest(&fs.volume(0).unwrap());
+    let doomed = digest(&fs.volume(1).unwrap());
+    fs.close().unwrap();
+    let old_state = Container::open(Disk(&disk)).unwrap().transaction();
+    drop(fs);
+
+    let mut base = disk.borrow().clone();
+    save(&image.path, &base);
+    let mut options = fs::File::options();
+    let on_disk = options.read(true).write(true).open(&image.path).unwrap();
+    let log = RefCell::new(Log::default());
+    let mut fs = Filesystem::open(Logged(Disk(&disk), &log)).unwrap();
+    if encrypted {
+        fs.unlock(1, None, b"password").unwrap();
+    }
+    fs.delete_volume(1, NOW).unwrap();
+    let free = fs.free_blocks();
+    let mut states = BTreeMap::from([(old_state, kept)]);
+    let mut remember = || {
+        let container = Container::open(Disk(&disk)).unwrap();
+        states.insert(
+            container.transaction(),
+            digest(&container.volume(0).unwrap()),
+        );
+    };
+    remember();
+    for round in 0..3 {
+        let name = format!("new {round}");
+        let id = fs.create(0, 2, &name, &file(0o100644), NOW).unwrap();
+        fs.write(0, id, 0, &vec![round + 1; 8 << 20], NOW).unwrap();
+        fs.commit().unwrap();
+        remember();
+    }
+    fs.close().unwrap();
+    let log = log.borrow();
+    let mut random = Random(0x7777_0002);
+    let (mut start, mut before, mut after, mut most_lost) = (0, 0, 0, 0);
+    let mut complaints = BTreeMap::<String, usize>::new();
+    for end in &log.flushes {
+        let writes = &log.writes[start..*end];
+        let attempts = if writes.len() == 1 { 16 } else { 6 };
+        for attempt in 0..attempts {
+            let torn = Torn {
+                base: &base,
+                sectors: RefCell::default(),
+            };
+            for (offset, data) in writes {
+                let whole = random.below(3);
+                for (index, sector) in data.chunks(SECTOR).enumerate() {
+                    let written = whole == 0 || (whole == 1 && random.below(2) == 0);
+                    if attempt == 1 || (attempt > 1 && written) {
+                        let at = offset + (index * SECTOR) as u64;
+                        (&torn).write_at(at, sector).unwrap();
+                    }
+                }
+            }
+            let what = format!("write {start}, attempt {attempt}");
+            let mut fs = Filesystem::open(&torn).unwrap();
+            let state = Container::open(&torn).unwrap().transaction();
+            let kept = states.get(&state).expect(&what);
+            assert!(digest(&fs.volume(0).unwrap()) == *kept, "{what}");
+            let present = fs.volume(1).is_ok();
+            if present {
+                before += 1;
+                if encrypted {
+                    fs.unlock(1, None, b"password").expect(&what);
+                }
+                assert!(digest(&fs.volume(1).unwrap()) == doomed, "{what}");
+                fs.delete_volume(1, NOW).expect(&what);
+            } else {
+                after += 1;
+            }
+            let id = fs.create(0, 2, "after", &file(0o100644), NOW).unwrap();
+            fs.write(0, id, 0, &[1; 5000], NOW).unwrap();
+            fs.close().unwrap();
+            let used = 2060 * states.range(..=state).count().saturating_sub(2) as u64;
+            most_lost = most_lost.max(free.saturating_sub(fs.free_blocks() + used));
+            let result = torn.check(&on_disk, &image.path);
+            *complaints.entry(result).or_default() += 1;
+        }
+        for (offset, data) in writes {
+            let at = *offset as usize;
+            base[at..at + data.len()].copy_from_slice(data);
+            on_disk.write_all_at(data, *offset).unwrap();
+        }
+        start = *end;
+    }
+    println!(
+        "{name}: {} flushes, {before} cuts before and {after} after the deletion, \
+         at most {most_lost} blocks lost, checks: {complaints:?}",
+        log.flushes.len()
+    );
+    assert!(before > 5 && after > 5);
+    assert!(complaints.keys().all(String::is_empty), "{complaints:?}");
+    assert!(most_lost < 20, "{most_lost} blocks lost");
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn deleting_a_volume_survives_power_loss() {
+    deletion_survives_power_loss("crash-delete", false);
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn deleting_an_encrypted_volume_survives_power_loss() {
+    deletion_survives_power_loss("crash-delete-encrypted", true);
 }
 
 #[test]

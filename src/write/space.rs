@@ -151,6 +151,7 @@ pub(super) struct Space {
     pool_bitmap: Bitmap,
     pool_dirty: bool,
     fresh: BTreeMap<u64, u64>,
+    retired: Vec<Run>,
     cursor: u64,
     others: Vec<Object>,
 }
@@ -308,6 +309,7 @@ impl Space {
             pool_dirty: false,
             block_size: block as u64,
             fresh: BTreeMap::new(),
+            retired: Vec::new(),
             cursor: 0,
             others: objects,
             oid,
@@ -406,9 +408,10 @@ impl Space {
         Ok(())
     }
 
-    /// Blocks that were freed before a transaction can be used again.
-    pub fn drain<D: Device>(&mut self, container: &Container<D>, xid: u64) -> Result<()> {
-        self.release(container, xid.saturating_sub(1)).map(|_| ())
+    /// Frees any number of older blocks at once. They stay in use until the next commit, which
+    /// needs no more blocks when it frees them.
+    pub fn retire(&mut self, runs: Vec<Run>) {
+        self.retired.extend(runs);
     }
 
     fn release<D: Device>(&mut self, container: &Container<D>, last: u64) -> Result<bool> {
@@ -714,6 +717,9 @@ impl Space {
         nx: &mut [u8],
         xid: u64,
     ) -> Result<()> {
+        for run in core::mem::take(&mut self.retired) {
+            self.mark(container, run, false)?;
+        }
         if let Some(last) = xid.checked_sub(1) {
             let dirty = self.chunks.iter().filter(|chunk| chunk.dirty).count() as u64;
             while self.pool_free < 2 * dirty + self.infos.len() as u64 {
