@@ -245,8 +245,20 @@ fn read_volume<D: Device>(volume: &Volume<'_, D>) -> Model {
     let mut model = Model::default();
     let mut pending = vec![2];
     while let Some(directory) = pending.pop() {
-        for entry in volume.read_dir(directory).unwrap() {
-            let entry = entry.unwrap();
+        let entries: Vec<_> = volume
+            .read_dir(directory)
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        for (index, entry) in entries.iter().enumerate() {
+            let mut rest = volume.read_dir_from(directory, entry.position).unwrap();
+            let next = rest.next().map(|entry| entry.unwrap().name);
+            assert_eq!(
+                next.as_ref(),
+                entries.get(index + 1).map(|entry| &entry.name)
+            );
+        }
+        for entry in entries {
             model.names.insert((directory, entry.name), entry.inode);
             for name in volume.xattrs(entry.inode).unwrap() {
                 let name = name.unwrap();
@@ -486,6 +498,12 @@ fn random_changes_between_snapshots() {
         let volume = container.volume(0).unwrap();
         for (name, model) in &kept {
             let snapshot = volume.open_snapshot(name).unwrap();
+            let mut found = volume.snapshots().unwrap().map(Result::unwrap);
+            let at = found.find(|found| found.name == *name).unwrap().transaction;
+            assert_eq!(
+                volume.open_snapshot_at(at).unwrap().file_count(),
+                snapshot.file_count()
+            );
             assert!(read_volume(&snapshot) == *model, "round {round}, {name}");
         }
     }

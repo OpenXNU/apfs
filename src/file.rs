@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
 
-use crate::block::{owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
+use crate::block::{array_at, owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
 use crate::compression::{Compressed, HEADER_XATTR};
 use crate::tree::{Cursor, Key, Space, Tree};
 use crate::volume::RecordKey;
@@ -125,6 +125,8 @@ pub struct DirEntry {
     pub name: String,
     pub inode: u64,
     pub kind: FileKind,
+    /// Where `read_dir_from` continues after this entry, even if entries were removed.
+    pub position: u64,
 }
 
 struct Group<'c, D> {
@@ -267,6 +269,8 @@ pub(crate) fn same_name(left: &str, right: &str, fold: bool) -> Result<bool> {
     Ok(normalized(left, fold)? == normalized(right, fold)?)
 }
 
+const SAME_HASH: u32 = 8;
+
 fn dir_entry(key: &[u8], val: &[u8], hashed: bool) -> Result<DirEntry> {
     let (len, start) = if hashed {
         ((u32_at(key, 0)? & 0x3ff) as usize, 4)
@@ -282,20 +286,51 @@ fn dir_entry(key: &[u8], val: &[u8], hashed: bool) -> Result<DirEntry> {
         name: owned_str(name)?,
         inode: u64_at(val, 0)?,
         kind: FileKind::from_bits(u16_at(val, 16)? & 0xf)?,
+        position: 0,
     })
 }
 
 pub struct ReadDir<'c, D> {
     group: Group<'c, D>,
     hashed: bool,
+    skip: u64,
+    next: u64,
+}
+
+impl<D: Device> ReadDir<'_, D> {
+    /// Positions are made from the name hash and a number for names with the same hash.
+    fn number(&mut self, key: &[u8]) -> Result<u64> {
+        let first = if self.hashed {
+            u64::from(u32_at(key, 0)?) << SAME_HASH
+        } else {
+            0
+        };
+        let at = self.next.max(first);
+        self.next = at + 1;
+        Ok(at)
+    }
 }
 
 impl<D: Device> Iterator for ReadDir<'_, D> {
     type Item = Result<DirEntry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let hashed = self.hashed;
-        self.group.next(|key, val| dir_entry(key, val, hashed))
+        loop {
+            let mut raw = [0; 4];
+            let hashed = self.hashed;
+            let entry = self.group.next(|key, val| {
+                raw = array_at(key, 0)?;
+                dir_entry(key, val, hashed)
+            })?;
+            let numbered = entry.and_then(|mut entry| {
+                entry.position = self.number(&raw)? + 1;
+                Ok(entry)
+            });
+            match numbered {
+                Ok(entry) if entry.position <= self.skip => {}
+                other => return Some(other),
+            }
+        }
     }
 }
 
@@ -376,9 +411,29 @@ impl<'c, D: Device> Volume<'c, D> {
     }
 
     pub fn read_dir(&self, id: u64) -> Result<ReadDir<'c, D>> {
+        self.read_dir_from(id, 0)
+    }
+
+    pub fn read_dir_from(&self, id: u64, position: u64) -> Result<ReadDir<'c, D>> {
+        let hashed = self.has_hashed_names();
+        let group = if hashed {
+            let target = NameKey {
+                id,
+                kind: RecordKey::DIR_ENTRY,
+                hash: (position >> SAME_HASH) as u32 & NAME_HASH,
+            };
+            Group {
+                cursor: self.records()?.ceil(&target)?,
+                key: RecordKey::first(id, RecordKey::DIR_ENTRY),
+            }
+        } else {
+            Group::open(self, id, RecordKey::DIR_ENTRY)?
+        };
         Ok(ReadDir {
-            group: Group::open(self, id, RecordKey::DIR_ENTRY)?,
-            hashed: self.has_hashed_names(),
+            group,
+            hashed,
+            skip: position,
+            next: 0,
         })
     }
 

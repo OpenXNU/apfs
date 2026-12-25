@@ -1,20 +1,29 @@
 #![no_std]
+#![allow(clippy::too_many_arguments)]
 
 extern crate alloc;
 
 use alloc::boxed::Box;
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::{c_char, c_int, c_void};
-use core::mem::ManuallyDrop;
 use core::{ptr, slice, str};
 
-use apfs::{Container, Device, Error, Inode, ReadError, Volume};
+use apfs::{
+    Device, DeviceMut, Error, Filesystem, Inode, NewFile, NewVolume, Overlay, ReadError, Volume,
+    WriteError,
+};
 
 const ENOENT: c_int = 2;
 const EIO: c_int = 5;
 const ENOMEM: c_int = 12;
+const EEXIST: c_int = 17;
+const ENOTDIR: c_int = 20;
+const EISDIR: c_int = 21;
 const EINVAL: c_int = 22;
+const ENOSPC: c_int = 28;
+const EROFS: c_int = 30;
 const ENOTSUP: c_int = 45;
+const ENOTEMPTY: c_int = 66;
 const EILSEQ: c_int = 92;
 
 const ALLOC_ALIGN: usize = 16;
@@ -53,9 +62,11 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 #[repr(C)]
 pub struct RawDevice {
     read: unsafe extern "C" fn(*mut RawDevice, offset: u64, buf: *mut u8, len: usize) -> c_int,
+    write: unsafe extern "C" fn(*mut RawDevice, offset: u64, buf: *const u8, len: usize) -> c_int,
+    flush: unsafe extern "C" fn(*mut RawDevice) -> c_int,
 }
 
-struct Disk(*mut RawDevice);
+pub struct Disk(*mut RawDevice);
 
 impl Device for Disk {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
@@ -67,17 +78,47 @@ impl Device for Disk {
     }
 }
 
-pub struct Mount {
-    volume: ManuallyDrop<Volume<'static, Disk>>,
-    container: *mut Container<Disk>,
+impl DeviceMut for Disk {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), WriteError> {
+        // SAFETY: the caller keeps the device alive, and data is readable for its length.
+        match unsafe { ((*self.0).write)(self.0, offset, data.as_ptr(), data.len()) } {
+            0 => Ok(()),
+            _ => Err(WriteError),
+        }
+    }
+
+    fn flush(&self) -> Result<(), WriteError> {
+        // SAFETY: the caller keeps the device alive.
+        match unsafe { ((*self.0).flush)(self.0) } {
+            0 => Ok(()),
+            _ => Err(WriteError),
+        }
+    }
 }
 
-impl Drop for Mount {
-    fn drop(&mut self) {
-        // SAFETY: the volume borrows the container, so it goes first; both are dropped once.
-        unsafe {
-            ManuallyDrop::drop(&mut self.volume);
-            drop(Box::from_raw(self.container));
+pub type Fs = Filesystem<Disk>;
+
+/// A volume, or one of its snapshots when `snapshot` is not zero.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Target {
+    snapshot: u64,
+    index: u32,
+}
+
+impl Target {
+    fn view<'a>(&self, fs: &'a Fs) -> Result<Volume<'a, Overlay<Disk>>, c_int> {
+        let volume = fs.volume(self.index as usize).map_err(errno)?;
+        match self.snapshot {
+            0 => Ok(volume),
+            snapshot => volume.open_snapshot_at(snapshot).map_err(errno),
+        }
+    }
+
+    fn change(&self) -> Result<usize, c_int> {
+        match self.snapshot {
+            0 => Ok(self.index as usize),
+            _ => Err(EROFS),
         }
     }
 }
@@ -85,6 +126,7 @@ impl Drop for Mount {
 #[repr(C)]
 pub struct Info {
     blocks: u64,
+    free: u64,
     used: u64,
     files: u64,
     directories: u64,
@@ -94,6 +136,8 @@ pub struct Info {
     case_insensitive: bool,
     sealed: bool,
     encrypted: bool,
+    writable: bool,
+    supported: bool,
     uuid: [u8; 16],
     group: [u8; 16],
     container: [u8; 16],
@@ -101,9 +145,11 @@ pub struct Info {
 }
 
 impl Info {
-    fn of_container(container: &Container<Disk>) -> Self {
+    fn of_container(fs: &Fs) -> Self {
+        let container = fs.container();
         Self {
             blocks: container.block_count(),
+            free: fs.free_blocks(),
             used: 0,
             files: 0,
             directories: 0,
@@ -113,6 +159,8 @@ impl Info {
             case_insensitive: false,
             sealed: false,
             encrypted: false,
+            writable: fs.read_only().is_none(),
+            supported: true,
             uuid: [0; 16],
             group: [0; 16],
             container: *container.uuid(),
@@ -120,26 +168,30 @@ impl Info {
         }
     }
 
-    fn of_volume(container: &Container<Disk>, index: usize, volume: &Volume<'_, Disk>) -> Self {
+    fn of_volume(fs: &Fs, target: &Target) -> Result<Self, c_int> {
+        let volume = target.view(fs)?;
+        let writable = target.snapshot == 0 && fs.check_writable(target.index as usize).is_ok();
         let mut info = Self {
             used: volume.used_blocks(),
             files: volume.file_count(),
             directories: volume.directory_count(),
-            index: index as u32,
+            index: target.index,
             role: volume.role(),
             case_insensitive: volume.is_case_insensitive(),
             sealed: volume.is_sealed(),
             encrypted: volume.is_encrypted(),
+            writable,
+            supported: volume.check_supported().is_ok(),
             uuid: *volume.uuid(),
             group: *volume.group(),
-            ..Self::of_container(container)
+            ..Self::of_container(fs)
         };
         info.name
             .iter_mut()
             .take(255)
             .zip(volume.name().bytes())
             .for_each(|(to, from)| *to = from);
-        info
+        Ok(info)
     }
 }
 
@@ -167,6 +219,7 @@ type EntryCallback = unsafe extern "C" fn(
     len: usize,
     id: u64,
     kind: u8,
+    next: u64,
 ) -> bool;
 type NameCallback = unsafe extern "C" fn(context: *mut c_void, name: *const u8, len: usize) -> bool;
 
@@ -176,6 +229,13 @@ fn errno(error: Error) -> c_int {
         Error::NotApfs => EINVAL,
         Error::Unsupported(_) => ENOTSUP,
         Error::NotFound => ENOENT,
+        Error::Exists => EEXIST,
+        Error::NotEmpty => ENOTEMPTY,
+        Error::NotDirectory => ENOTDIR,
+        Error::IsDirectory => EISDIR,
+        Error::InvalidName => EINVAL,
+        Error::NoSpace => ENOSPC,
+        Error::ReadOnly => EROFS,
         _ => EIO,
     }
 }
@@ -190,99 +250,108 @@ unsafe fn text<'a>(name: *const c_char, len: usize) -> Result<&'a str, c_int> {
     str::from_utf8(unsafe { slice::from_raw_parts(name.cast(), len) }).map_err(|_| EILSEQ)
 }
 
-fn open(device: *mut RawDevice, wanted: Option<usize>, info: &mut Info) -> Result<Box<Mount>, c_int> {
-    let container = Box::into_raw(Box::new(Container::open(Disk(device)).map_err(errno)?));
-    // SAFETY: the container stays allocated until Mount is dropped or the error path below runs.
-    let shared: &'static Container<Disk> = unsafe { &*container };
-    let found = match wanted {
-        Some(index) => shared.volume(index).map(|volume| (index, volume)),
-        None => pick(shared),
-    };
-    let (index, volume) = match found.and_then(|found| found.1.check_supported().map(|()| found)) {
-        Ok(found) => found,
-        Err(error) => {
-            // SAFETY: every volume borrowing the container is gone.
-            drop(unsafe { Box::from_raw(container) });
-            return Err(errno(error));
-        }
-    };
-    *info = Info::of_volume(shared, index, &volume);
-    Ok(Box::new(Mount {
-        volume: ManuallyDrop::new(volume),
-        container,
-    }))
-}
-
-fn pick(container: &'static Container<Disk>) -> apfs::Result<(usize, Volume<'static, Disk>)> {
-    let mut first = Err(Error::NotFound);
-    for index in 0..container.volume_count() {
-        let volume = match container.volume(index) {
-            Ok(volume) => volume,
-            Err(Error::NotFound) => continue,
-            Err(error) => return Err(error),
-        };
-        if volume.role() == ROLE_SYSTEM {
-            return Ok((index, volume));
-        }
-        if first.is_err() {
-            first = Ok((index, volume));
-        }
-    }
-    first
-}
-
 /// # Safety
-/// `device` must be valid, `info` writable, and `callback` must accept `context`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn apfs_scan(
-    device: *mut RawDevice,
-    info: *mut Info,
-    callback: unsafe extern "C" fn(context: *mut c_void, info: *const Info),
-    context: *mut c_void,
-) -> c_int {
-    let container = match Container::open(Disk(device)) {
-        Ok(container) => container,
-        Err(error) => return errno(error),
-    };
-    unsafe { info.write(Info::of_container(&container)) };
-    for index in 0..container.volume_count() {
-        if let Ok(volume) = container.volume(index) {
-            unsafe { callback(context, &Info::of_volume(&container, index, &volume)) };
-        }
-    }
-    0
-}
-
-/// # Safety
-/// `device` must stay valid until `apfs_close`; `info` and `out` must be writable.
+/// `device` must stay valid until `apfs_close`; `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_open(
     device: *mut RawDevice,
-    index: c_int,
-    info: *mut Info,
-    out: *mut *mut Mount,
+    writable: bool,
+    out: *mut *mut Fs,
 ) -> c_int {
-    let result = open(device, usize::try_from(index).ok(), unsafe { &mut *info });
-    status(result.map(|mount| unsafe { *out = Box::into_raw(mount) }))
+    let result = Filesystem::open(Disk(device)).map_err(errno);
+    status(result.map(|mut fs| {
+        if !writable {
+            fs.set_read_only();
+        }
+        unsafe { *out = Box::into_raw(Box::new(fs)) }
+    }))
 }
 
 /// # Safety
-/// `mount` must come from `apfs_open` and must not be used afterwards.
+/// `fs` must come from `apfs_open` and must not be used afterwards.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn apfs_close(mount: *mut Mount) {
-    drop(unsafe { Box::from_raw(mount) });
+pub unsafe extern "C" fn apfs_close(fs: *mut Fs) -> c_int {
+    let mut fs = unsafe { Box::from_raw(fs) };
+    status(fs.close().map_err(errno))
+}
+
+/// Writes all changes. With `clean` the container also looks unmounted.
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_commit(fs: &mut Fs, clean: bool) -> c_int {
+    let result = if clean { fs.close() } else { fs.commit() };
+    status(result.map_err(errno))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_has_changes(fs: &Fs) -> bool {
+    fs.has_changes()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_volume_count(fs: &Fs) -> u32 {
+    fs.container().volume_count() as u32
+}
+
+/// The system volume, or else the first one.
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_default_volume(fs: &Fs) -> u32 {
+    let is_system = |index: &usize| {
+        let volume = fs.volume(*index);
+        volume.is_ok_and(|volume| volume.role() == ROLE_SYSTEM)
+    };
+    let found = (0..fs.container().volume_count()).find(is_system);
+    found.unwrap_or(0) as u32
 }
 
 /// # Safety
-/// `mount` must be open; `out` and `attributes` must be writable.
+/// `info` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_container_info(fs: &Fs, info: *mut Info) {
+    unsafe { info.write(Info::of_container(fs)) };
+}
+
+/// # Safety
+/// `info` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_volume_info(fs: &Fs, target: &Target, info: *mut Info) -> c_int {
+    let result = Info::of_volume(fs, target);
+    status(result.map(|found| unsafe { info.write(found) }))
+}
+
+/// Adds a volume with the name, role, numbers and case rule in `info`, and sets its index.
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_create_volume(fs: &mut Fs, info: &mut Info, now: u64) -> c_int {
+    let len = info.name.iter().position(|byte| *byte == 0).unwrap_or(0);
+    let made = match str::from_utf8(info.name.get(..len).unwrap_or_default()) {
+        Ok(name) => {
+            let new = NewVolume {
+                name,
+                role: info.role,
+                uuid: info.uuid,
+                group: info.group,
+                case_sensitive: !info.case_insensitive,
+            };
+            fs.create_volume(&new, now).map_err(errno)
+        }
+        Err(_) => Err(EILSEQ),
+    };
+    status(made.map(|index| info.index = index as u32))
+}
+
+/// # Safety
+/// `out` and `attributes` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_inode_open(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     id: u64,
     attributes: *mut Attributes,
     out: *mut *mut Inode,
 ) -> c_int {
-    status(mount.volume.inode(id).map_err(errno).map(|inode| unsafe {
+    let inode = target
+        .view(fs)
+        .and_then(|volume| volume.inode(id).map_err(errno));
+    status(inode.map(|inode| unsafe {
         *attributes = Attributes {
             id,
             parent: inode.parent,
@@ -314,14 +383,15 @@ pub unsafe extern "C" fn apfs_inode_close(inode: *mut Inode) {
 /// `name` must be readable for `len` bytes and `id` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_lookup(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     directory: u64,
     name: *const c_char,
     len: usize,
     id: *mut u64,
 ) -> c_int {
-    let entry = unsafe { text(name, len) }
-        .and_then(|name| mount.volume.lookup(directory, name).map_err(errno));
+    let find = |name| target.view(fs)?.lookup(directory, name).map_err(errno);
+    let entry = unsafe { text(name, len) }.and_then(find);
     status(entry.map(|entry| unsafe { *id = entry.inode }))
 }
 
@@ -329,31 +399,35 @@ pub unsafe extern "C" fn apfs_lookup(
 /// `callback` must accept `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_read_dir(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     directory: u64,
-    skip: u64,
+    position: u64,
     callback: EntryCallback,
     context: *mut c_void,
 ) -> c_int {
-    let list = || -> Result<(), Error> {
-        for entry in mount.volume.read_dir(directory)?.skip(skip as usize) {
-            let entry = entry?;
+    let list = || -> Result<(), c_int> {
+        let volume = target.view(fs)?;
+        for entry in volume.read_dir_from(directory, position).map_err(errno)? {
+            let entry = entry.map_err(errno)?;
             let kind = entry.kind as u8;
             let name = entry.name.as_bytes();
-            if !unsafe { callback(context, name.as_ptr(), name.len(), entry.inode, kind) } {
+            let next = entry.position;
+            if !unsafe { callback(context, name.as_ptr(), name.len(), entry.inode, kind, next) } {
                 break;
             }
         }
         Ok(())
     };
-    status(list().map_err(errno))
+    status(list())
 }
 
 /// # Safety
 /// `buf` must be writable for `len` bytes and `done` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_read(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     inode: &Inode,
     offset: u64,
     buf: *mut u8,
@@ -361,21 +435,28 @@ pub unsafe extern "C" fn apfs_read(
     done: *mut usize,
 ) -> c_int {
     let buf = unsafe { slice::from_raw_parts_mut(buf, len) };
-    let read = mount.volume.read(inode, offset, buf).map_err(errno);
-    status(read.map(|len| unsafe { *done = len }))
+    let read = |volume: Volume<'_, _>| volume.read(inode, offset, buf).map_err(errno);
+    status(
+        target
+            .view(fs)
+            .and_then(read)
+            .map(|len| unsafe { *done = len }),
+    )
 }
 
 /// # Safety
 /// `callback` must accept `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_read_link(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     id: u64,
     callback: NameCallback,
     context: *mut c_void,
 ) -> c_int {
-    status(mount.volume.read_link(id).map_err(errno).map(|target| {
-        unsafe { callback(context, target.as_ptr(), target.len()) };
+    let read = |volume: Volume<'_, _>| volume.read_link(id).map_err(errno);
+    status(target.view(fs).and_then(read).map(|link| {
+        unsafe { callback(context, link.as_ptr(), link.len()) };
     }))
 }
 
@@ -383,15 +464,16 @@ pub unsafe extern "C" fn apfs_read_link(
 /// `name` must be readable for `len` bytes; `callback` must accept `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_xattr(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     id: u64,
     name: *const c_char,
     len: usize,
     callback: NameCallback,
     context: *mut c_void,
 ) -> c_int {
-    let data =
-        unsafe { text(name, len) }.and_then(|name| mount.volume.xattr(id, name).map_err(errno));
+    let read = |name| target.view(fs)?.xattr(id, name).map_err(errno);
+    let data = unsafe { text(name, len) }.and_then(read);
     status(data.map(|data| {
         unsafe { callback(context, data.as_ptr(), data.len()) };
     }))
@@ -401,19 +483,217 @@ pub unsafe extern "C" fn apfs_xattr(
 /// `callback` must accept `context`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_xattrs(
-    mount: &Mount,
+    fs: &Fs,
+    target: &Target,
     id: u64,
     callback: NameCallback,
     context: *mut c_void,
 ) -> c_int {
-    let list = || -> Result<(), Error> {
-        for name in mount.volume.xattrs(id)? {
-            let name = name?;
+    let list = || -> Result<(), c_int> {
+        for name in target.view(fs)?.xattrs(id).map_err(errno)? {
+            let name = name.map_err(errno)?;
             if !unsafe { callback(context, name.as_ptr(), name.len()) } {
                 break;
             }
         }
         Ok(())
     };
-    status(list().map_err(errno))
+    status(list())
+}
+
+/// The attributes of a new file, or the ones to change where `set` has the bit.
+#[repr(C)]
+pub struct Changes {
+    created: u64,
+    modified: u64,
+    accessed: u64,
+    uid: u32,
+    gid: u32,
+    flags: u32,
+    device: u32,
+    mode: u16,
+    set: u16,
+}
+
+const SET_CREATED: u16 = 0x01;
+const SET_MODIFIED: u16 = 0x02;
+const SET_ACCESSED: u16 = 0x04;
+const SET_UID: u16 = 0x08;
+const SET_GID: u16 = 0x10;
+const SET_FLAGS: u16 = 0x20;
+const SET_MODE: u16 = 0x40;
+
+/// A name in a directory.
+#[repr(C)]
+pub struct Place {
+    directory: u64,
+    name: *const c_char,
+    len: usize,
+}
+
+impl Place {
+    fn get(&self) -> Result<(u64, &str), c_int> {
+        // SAFETY: the C side points `name` at `len` bytes for the length of the call.
+        Ok((self.directory, unsafe { text(self.name, self.len) }?))
+    }
+}
+
+/// # Safety
+/// `link` must be null or readable for `link_len` bytes, and `id` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_create(
+    fs: &mut Fs,
+    target: &Target,
+    place: &Place,
+    new: &Changes,
+    link: *const c_char,
+    link_len: usize,
+    now: u64,
+    id: *mut u64,
+) -> c_int {
+    let mut make = || -> Result<u64, c_int> {
+        let (directory, name) = place.get()?;
+        let link = if link.is_null() {
+            None
+        } else {
+            Some(unsafe { text(link, link_len) }?)
+        };
+        let file = NewFile {
+            mode: new.mode,
+            uid: new.uid,
+            gid: new.gid,
+            device: new.device,
+            link,
+        };
+        let volume = target.change()?;
+        fs.create(volume, directory, name, &file, now)
+            .map_err(errno)
+    };
+    status(make().map(|made| unsafe { *id = made }))
+}
+
+/// Removes a name. A file without other names stays until `apfs_reclaim`.
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_remove(fs: &mut Fs, target: &Target, place: &Place, now: u64) -> c_int {
+    let mut remove = || {
+        let (directory, name) = place.get()?;
+        let volume = target.change()?;
+        let kind = fs
+            .volume(volume)
+            .and_then(|volume| volume.lookup(directory, name));
+        let keep = kind.map_err(errno)?.kind != apfs::FileKind::Directory;
+        let removed = fs.remove(volume, directory, name, keep, now);
+        removed.map(|_| ()).map_err(errno)
+    };
+    status(remove())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_reclaim(fs: &mut Fs, target: &Target, id: u64, now: u64) -> c_int {
+    let reclaim = |volume| fs.reclaim(volume, id, now).map_err(errno);
+    status(target.change().and_then(reclaim))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_reclaim_all(fs: &mut Fs, target: &Target, now: u64) -> c_int {
+    let reclaim = |volume| fs.reclaim_all(volume, now).map(|_| ()).map_err(errno);
+    status(target.change().and_then(reclaim))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_rename(
+    fs: &mut Fs,
+    target: &Target,
+    from: &Place,
+    to: &Place,
+    now: u64,
+) -> c_int {
+    let mut rename = || {
+        let volume = target.change()?;
+        let renamed = fs.rename(volume, from.get()?, to.get()?, true, now);
+        renamed.map(|_| ()).map_err(errno)
+    };
+    status(rename())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_link(fs: &mut Fs, target: &Target, id: u64, to: &Place, now: u64) -> c_int {
+    let mut link = || {
+        let (directory, name) = to.get()?;
+        let volume = target.change()?;
+        fs.link(volume, id, directory, name, now).map_err(errno)
+    };
+    status(link())
+}
+
+/// # Safety
+/// `data` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_write(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let data = unsafe { slice::from_raw_parts(data, len) };
+    let write = |volume| fs.write(volume, id, offset, data, now).map_err(errno);
+    status(target.change().and_then(write))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_resize(fs: &mut Fs, target: &Target, id: u64, size: u64, now: u64) -> c_int {
+    let resize = |volume| fs.resize(volume, id, size, now).map_err(errno);
+    status(target.change().and_then(resize))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn apfs_set_attributes(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    changes: &Changes,
+    now: u64,
+) -> c_int {
+    let has = |bit: u16| changes.set & bit != 0;
+    let new = apfs::Attributes {
+        mode: has(SET_MODE).then_some(changes.mode),
+        uid: has(SET_UID).then_some(changes.uid),
+        gid: has(SET_GID).then_some(changes.gid),
+        flags: has(SET_FLAGS).then_some(changes.flags),
+        created: has(SET_CREATED).then_some(changes.created),
+        modified: has(SET_MODIFIED).then_some(changes.modified),
+        accessed: has(SET_ACCESSED).then_some(changes.accessed),
+    };
+    let set = |volume| fs.set_attributes(volume, id, &new, now).map_err(errno);
+    status(target.change().and_then(set))
+}
+
+/// Sets an extended attribute, or removes it when `data` is null.
+///
+/// # Safety
+/// `name` and `data` must be readable for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_set_xattr(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    name: *const c_char,
+    name_len: usize,
+    data: *const u8,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let mut set = || {
+        let volume = target.change()?;
+        let name = unsafe { text(name, name_len) }?;
+        if data.is_null() {
+            return fs.remove_xattr(volume, id, name, now).map_err(errno);
+        }
+        let data = unsafe { slice::from_raw_parts(data, len) };
+        fs.set_xattr(volume, id, name, data, now).map_err(errno)
+    };
+    status(set())
 }

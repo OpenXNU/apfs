@@ -166,6 +166,22 @@ impl<'c, D: Device> Volume<'c, D> {
         Ok(Snapshots { cursor })
     }
 
+    pub fn open_snapshot_at(&self, transaction: u64) -> Result<Self> {
+        let target = RecordKey::first(transaction, RecordKey::SNAPSHOT);
+        let tree = self.tree(self.snapshot_tree, self.snapshot_physical);
+        let cursor = tree.ceil(&target)?.ok_or(Error::NotFound)?;
+        let found = next_snapshot(&cursor)?.ok_or(Error::NotFound)?;
+        if found.transaction != transaction {
+            return Err(Error::NotFound);
+        }
+        Self::load(
+            self.container,
+            found.superblock,
+            transaction,
+            Some(self.omap_root),
+        )
+    }
+
     pub fn open_snapshot(&self, name: &str) -> Result<Self> {
         for snapshot in self.snapshots()? {
             let snapshot = snapshot?;
