@@ -1,17 +1,18 @@
 use alloc::vec::Vec;
 
 use crate::block::{ObjectType, array_at, checksum_valid, has_type, u16_at, u32_at, u64_at};
+use crate::omap::{self, Mapping};
 use crate::seal::{Hash, hash};
-use crate::{Container, Device, Error, Result, omap};
+use crate::{Container, Device, Error, Result};
 
-const DATA: usize = 56;
-const INFO: usize = 40;
-const MAX_DEPTH: usize = 12;
-const NO_OFFSET: u16 = 0xffff;
+pub(crate) const DATA: usize = 56;
+pub(crate) const INFO: usize = 40;
+pub(crate) const MAX_DEPTH: usize = 12;
+pub(crate) const NO_OFFSET: u16 = 0xffff;
 
-const NODE_ROOT: u16 = 0x01;
-const NODE_LEAF: u16 = 0x02;
-const NODE_FIXED: u16 = 0x04;
+pub(crate) const NODE_ROOT: u16 = 0x01;
+pub(crate) const NODE_LEAF: u16 = 0x02;
+pub(crate) const NODE_FIXED: u16 = 0x04;
 const TREE_HASHED: u32 = 0x80;
 const TREE_NO_HEADER: u32 = 0x100;
 
@@ -39,19 +40,19 @@ impl<D> Clone for Tree<'_, D> {
 
 impl<D> Copy for Tree<'_, D> {}
 
-#[derive(Clone, Copy)]
-struct Shape {
-    key_size: usize,
-    val_size: usize,
-    no_header: bool,
-    hashed: bool,
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Shape {
+    pub key_size: usize,
+    pub val_size: usize,
+    pub no_header: bool,
+    pub hashed: bool,
 }
 
-struct Node {
-    data: Vec<u8>,
-    shape: Shape,
-    level: u16,
-    count: usize,
+pub(crate) struct Node {
+    pub data: Vec<u8>,
+    pub shape: Shape,
+    pub level: u16,
+    pub count: usize,
     fixed: bool,
     toc: usize,
     keys: usize,
@@ -59,7 +60,7 @@ struct Node {
 }
 
 impl Node {
-    fn parse(data: Vec<u8>, shape: Shape, root: bool) -> Result<Self> {
+    pub fn parse(data: Vec<u8>, shape: Shape, root: bool) -> Result<Self> {
         let flags = u16_at(&data, 32)?;
         let level = u16_at(&data, 34)?;
         let count = u32_at(&data, 36)? as usize;
@@ -87,7 +88,26 @@ impl Node {
         })
     }
 
-    fn record(&self, index: usize) -> Result<(&[u8], Option<&[u8]>)> {
+    pub fn parse_root(data: Vec<u8>) -> Result<Node> {
+        let info = data.len().saturating_sub(INFO);
+        if u32_at(&data, info + 4)? as usize != data.len() {
+            return Err(Error::Unsupported("tree node size"));
+        }
+        let flags = u32_at(&data, info)?;
+        let shape = Shape {
+            key_size: u32_at(&data, info + 8)? as usize,
+            val_size: u32_at(&data, info + 12)? as usize,
+            no_header: flags & TREE_NO_HEADER != 0,
+            hashed: flags & TREE_HASHED != 0,
+        };
+        let node = Node::parse(data, shape, true)?;
+        if usize::from(node.level) >= MAX_DEPTH {
+            return Err(Error::Corrupt("tree depth"));
+        }
+        Ok(node)
+    }
+
+    pub fn record(&self, index: usize) -> Result<(&[u8], Option<&[u8]>)> {
         const BAD: Error = Error::Corrupt("tree record bounds");
         if index >= self.count {
             return Err(BAD);
@@ -135,7 +155,7 @@ impl Node {
         K::parse(self.record(index)?.0)
     }
 
-    fn child(&self, index: usize) -> Result<u64> {
+    pub fn child(&self, index: usize) -> Result<u64> {
         u64_at(
             self.record(index)?
                 .1
@@ -218,15 +238,29 @@ impl<'c, D: Device> Tree<'c, D> {
         Ok(nodes)
     }
 
-    fn load(&self, oid: u64, parent: Option<&Node>) -> Result<Node> {
-        let (block, mapped_no_header) = match self.space {
-            Space::Physical => (oid, false),
-            Space::Virtual { omap_root, xid } => {
-                let found = omap::lookup(self.container, omap_root, oid, xid)?
-                    .ok_or(Error::Corrupt("tree node is not mapped"))?;
-                (found.block, found.no_header)
-            }
-        };
+    pub fn locate(&self, oid: u64) -> Result<Mapping> {
+        match self.space {
+            Space::Physical => Ok(Mapping {
+                xid: 0,
+                block: oid,
+                no_header: false,
+            }),
+            Space::Virtual { omap_root, xid } => omap::lookup(self.container, omap_root, oid, xid)?
+                .ok_or(Error::Corrupt("tree node is not mapped")),
+        }
+    }
+
+    pub fn load(&self, oid: u64, parent: Option<&Node>) -> Result<Node> {
+        let at = self.locate(oid)?;
+        self.load_at(at.block, at.no_header, parent)
+    }
+
+    pub fn load_at(
+        &self,
+        block: u64,
+        mapped_no_header: bool,
+        parent: Option<&Node>,
+    ) -> Result<Node> {
         let data = self.container.read_block(block)?;
         let no_header = mapped_no_header || parent.is_some_and(|p| p.shape.no_header);
         if !no_header {
@@ -247,24 +281,7 @@ impl<'c, D: Device> Tree<'c, D> {
                 }
                 Ok(node)
             }
-            None => {
-                let info = data.len().saturating_sub(INFO);
-                if u32_at(&data, info + 4)? as usize != data.len() {
-                    return Err(Error::Unsupported("tree node size"));
-                }
-                let flags = u32_at(&data, info)?;
-                let shape = Shape {
-                    key_size: u32_at(&data, info + 8)? as usize,
-                    val_size: u32_at(&data, info + 12)? as usize,
-                    no_header: flags & TREE_NO_HEADER != 0,
-                    hashed: flags & TREE_HASHED != 0,
-                };
-                let node = Node::parse(data, shape, true)?;
-                if usize::from(node.level) >= MAX_DEPTH {
-                    return Err(Error::Corrupt("tree depth"));
-                }
-                Ok(node)
-            }
+            None => Node::parse_root(data),
         }
     }
 

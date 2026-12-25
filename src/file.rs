@@ -10,12 +10,12 @@ use crate::volume::RecordKey;
 use crate::{Device, Error, ROOT_INODE, Result, Volume};
 
 const NAME_HASH: u32 = !0x3ff;
-const FIELD_STREAM: u8 = 8;
-const FIELD_DEVICE: u8 = 14;
+pub(crate) const FIELD_STREAM: u8 = 8;
+pub(crate) const FIELD_DEVICE: u8 = 14;
 const FLAG_COMPRESSED: u32 = 0x20;
 const XATTR_STREAM: u16 = 0x1;
 const XATTR_EMBEDDED: u16 = 0x2;
-const SYMLINK_XATTR: &str = "com.apple.fs.symlink";
+pub(crate) const SYMLINK_XATTR: &str = "com.apple.fs.symlink";
 const MAX_XATTR: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,7 +31,7 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    fn from_bits(bits: u16) -> Result<Self> {
+    pub(crate) fn from_bits(bits: u16) -> Result<Self> {
         Ok(match bits {
             1 => Self::Fifo,
             2 => Self::CharDevice,
@@ -62,7 +62,7 @@ pub struct Inode {
     pub modified: u64,
     pub changed: u64,
     pub accessed: u64,
-    stream: u64,
+    pub(crate) stream: u64,
     compressed: Option<Compressed>,
 }
 
@@ -246,7 +246,7 @@ fn hash_letters(letters: impl Iterator<Item = char>) -> u32 {
     hash << 10
 }
 
-fn name_hash(name: &str, fold: bool) -> Result<u32> {
+pub(crate) fn name_hash(name: &str, fold: bool) -> Result<u32> {
     if !name.is_ascii() {
         return Ok(hash_letters(normalized(name, fold)?.into_iter()));
     }
@@ -257,7 +257,7 @@ fn name_hash(name: &str, fold: bool) -> Result<u32> {
     })
 }
 
-fn same_name(left: &str, right: &str, fold: bool) -> Result<bool> {
+pub(crate) fn same_name(left: &str, right: &str, fold: bool) -> Result<bool> {
     if left == right || (fold && left.eq_ignore_ascii_case(right)) {
         return Ok(true);
     }

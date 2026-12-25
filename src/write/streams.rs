@@ -1,0 +1,515 @@
+use alloc::vec::Vec;
+
+use super::edit::{Edit, Target};
+use super::node::Order;
+use super::records::{Stream, key, numbered_key};
+use super::{Filesystem, Owner};
+use crate::block::{ObjectType, put_u64, u32_at, u64_at, zeroed};
+use crate::tree::Key;
+use crate::volume::RecordKey;
+use crate::{DeviceMut, Error, Result};
+
+const LENGTH: u64 = u64::MAX >> 8;
+const KIND_SHIFT: u32 = 60;
+const NEW: u8 = 1;
+const UPDATE: u8 = 2;
+const NO_OWNER: u64 = 0;
+
+#[derive(Clone, Copy)]
+struct Extent {
+    start: u64,
+    len: u64,
+    flags: u64,
+    block: u64,
+    crypto: u64,
+}
+
+impl Extent {
+    fn value(&self) -> [u8; 24] {
+        let mut out = [0; 24];
+        let words = [self.len | self.flags, self.block, self.crypto];
+        for (slot, word) in out.as_chunks_mut::<8>().0.iter_mut().zip(words) {
+            *slot = word.to_le_bytes();
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Reference {
+    start: u64,
+    len: u64,
+    kind: u8,
+    owner: u64,
+    count: i32,
+}
+
+impl Reference {
+    fn parse(key: &[u8], val: &[u8]) -> Result<Self> {
+        let head = u64_at(val, 0)?;
+        Ok(Self {
+            start: RecordKey::parse(key)?.id,
+            len: head & (u64::MAX >> 4),
+            kind: (head >> KIND_SHIFT) as u8,
+            owner: u64_at(val, 8)?,
+            count: u32_at(val, 16)? as i32,
+        })
+    }
+
+    fn end(&self) -> u64 {
+        self.start + self.len
+    }
+
+    fn cut(&self, start: u64, end: u64) -> Self {
+        let start = start.max(self.start);
+        Self {
+            start,
+            len: end.min(self.end()).saturating_sub(start),
+            ..*self
+        }
+    }
+}
+
+impl<D: DeviceMut> Filesystem<D> {
+    fn extents(&self, volume: usize, stream: u64, from: u64, to: u64) -> Result<Vec<Extent>> {
+        const AT_ONCE: usize = 256;
+        let volume = self.volume(volume)?;
+        let target = RecordKey {
+            id: stream,
+            kind: RecordKey::EXTENT,
+            offset: from,
+        };
+        let mut cursor = volume.records()?.floor(&target)?;
+        let mut found = Vec::new();
+        if cursor.is_none() {
+            cursor = volume.records()?.ceil(&target)?;
+        }
+        let Some(mut cursor) = cursor else {
+            return Ok(found);
+        };
+        loop {
+            let (key, val) = cursor.record()?;
+            let key = RecordKey::parse(key)?;
+            if key.same_group(&target) {
+                let head = u64_at(val, 0)?;
+                let extent = Extent {
+                    start: key.offset,
+                    len: head & LENGTH,
+                    flags: head & !LENGTH,
+                    block: u64_at(val, 8)?,
+                    crypto: u64_at(val, 16)?,
+                };
+                if extent.start >= to {
+                    break;
+                }
+                if extent.start + extent.len > from {
+                    found.push(extent);
+                }
+            } else if key > target {
+                break;
+            }
+            if found.len() >= AT_ONCE || !cursor.advance::<RecordKey>()? {
+                break;
+            }
+        }
+        Ok(found)
+    }
+
+    pub(super) fn references(&self, volume: usize) -> Result<Target> {
+        Ok(Target {
+            root: u64_at(&self.state(volume)?.data, 144)?,
+            physical: true,
+            owner: Owner::Volume(volume),
+            order: Order::Records { hashed: false },
+            subtype: ObjectType::ExtentRefs,
+        })
+    }
+
+    fn edit_references(&mut self, volume: usize, at: u64, edit: Edit<'_>) -> Result<()> {
+        let target = self.references(volume)?;
+        let root = self.edit(&target, &key(at, RecordKey::EXTENT_REF), edit)?;
+        put_u64(&mut self.state_mut(volume)?.data, 144, root)
+    }
+
+    fn put_reference(&mut self, volume: usize, reference: &Reference) -> Result<()> {
+        if reference.len == 0 {
+            return Ok(());
+        }
+        let mut val = [0; 20];
+        let head = reference.len | u64::from(reference.kind) << KIND_SHIFT;
+        put_u64(&mut val, 0, head)?;
+        put_u64(&mut val, 8, reference.owner)?;
+        crate::block::put_u32(&mut val, 16, reference.count as u32)?;
+        self.edit_references(volume, reference.start, Edit::Put(&val))
+    }
+
+    fn reference_before(&self, volume: usize, block: u64) -> Result<Option<Reference>> {
+        let found = self.floor(
+            &self.references(volume)?,
+            &key(block, RecordKey::EXTENT_REF),
+        )?;
+        found
+            .map(|(key, val)| Reference::parse(&key, &val))
+            .transpose()
+    }
+
+    fn add_reference(&mut self, volume: usize, owner: u64, start: u64, len: u64) -> Result<()> {
+        let before = self.reference_before(volume, start)?.filter(|before| {
+            before.end() == start && (before.kind, before.owner, before.count) == (NEW, owner, 1)
+        });
+        let reference = match before {
+            Some(before) => Reference {
+                len: before.len + len,
+                ..before
+            },
+            None => Reference {
+                start,
+                len,
+                kind: NEW,
+                owner,
+                count: 1,
+            },
+        };
+        self.put_reference(volume, &reference)
+    }
+
+    /// Drops one reference to a range of file blocks and frees what nothing uses any more.
+    fn drop_reference(&mut self, volume: usize, start: u64, len: u64) -> Result<()> {
+        let end = start + len;
+        let mut at = start;
+        while at < end {
+            let found = self.reference_before(volume, at)?;
+            if let Some(found) = found.filter(|found| found.end() > at) {
+                let stop = end.min(found.end());
+                if found.start < at {
+                    self.put_reference(volume, &found.cut(0, at))?;
+                } else {
+                    self.edit_references(volume, found.start, Edit::Remove)?;
+                }
+                self.put_reference(volume, &found.cut(stop, u64::MAX))?;
+                let middle = Reference {
+                    count: found.count - 1,
+                    ..found.cut(at, stop)
+                };
+                if middle.count != 0 {
+                    self.put_reference(volume, &middle)?;
+                } else if middle.kind == NEW {
+                    self.free(Owner::Volume(volume), (at, stop - at))?;
+                }
+                at = stop;
+                continue;
+            }
+            if self.last_snapshot(Owner::Volume(volume))? == 0 {
+                return Err(Error::Corrupt("file block without a reference"));
+            }
+            let tree = self.references(volume)?;
+            let next = self
+                .tree(&tree)?
+                .ceil(&RecordKey::first(at, RecordKey::EXTENT_REF))?;
+            let stop = match next {
+                Some(cursor) => end.min(RecordKey::parse(cursor.record()?.0)?.id),
+                None => end,
+            };
+            let update = Reference {
+                start: at,
+                len: stop - at,
+                kind: UPDATE,
+                owner: NO_OWNER,
+                count: -1,
+            };
+            self.put_reference(volume, &update)?;
+            at = stop;
+        }
+        Ok(())
+    }
+
+    fn put_extent(&mut self, volume: usize, stream: u64, extent: &Extent) -> Result<()> {
+        let key = numbered_key(stream, RecordKey::EXTENT, extent.start);
+        self.edit_records(volume, &key, Edit::Put(&extent.value()))
+    }
+
+    /// Removes the file blocks between two offsets that are multiples of the block size.
+    fn punch(&mut self, volume: usize, stream: &mut Stream, from: u64, to: u64) -> Result<()> {
+        let block = u64::from(self.container.block_size);
+        loop {
+            let found = self.extents(volume, stream.id, from, to)?;
+            if found.is_empty() {
+                return Ok(());
+            }
+            for extent in found {
+                let end = extent.start + extent.len;
+                let (cut_from, cut_to) = (from.max(extent.start), to.min(end));
+                if extent.start < cut_from {
+                    let left = Extent {
+                        len: cut_from - extent.start,
+                        ..extent
+                    };
+                    self.put_extent(volume, stream.id, &left)?;
+                } else {
+                    let key = numbered_key(stream.id, RecordKey::EXTENT, extent.start);
+                    self.edit_records(volume, &key, Edit::Remove)?;
+                }
+                let skipped = (cut_to - extent.start) / block;
+                if cut_to < end {
+                    let moved = |at: u64| if at == 0 { 0 } else { at + skipped };
+                    let right = Extent {
+                        start: cut_to,
+                        len: end - cut_to,
+                        block: moved(extent.block),
+                        crypto: moved(extent.crypto),
+                        ..extent
+                    };
+                    self.put_extent(volume, stream.id, &right)?;
+                }
+                if extent.block == 0 {
+                    stream.sparse = stream.sparse.saturating_sub(cut_to - cut_from);
+                } else {
+                    let start = extent.block + (cut_from - extent.start) / block;
+                    self.drop_reference(volume, start, (cut_to - cut_from) / block)?;
+                }
+            }
+        }
+    }
+
+    fn add_hole(&mut self, volume: usize, stream: &mut Stream, to: u64) -> Result<()> {
+        if to <= stream.allocated {
+            return Ok(());
+        }
+        let hole = Extent {
+            start: stream.allocated,
+            len: to - stream.allocated,
+            flags: 0,
+            block: 0,
+            crypto: 0,
+        };
+        let before = match stream.allocated.checked_sub(1) {
+            Some(last) => self.extents(volume, stream.id, last, stream.allocated)?,
+            None => Vec::new(),
+        };
+        let hole_len = hole.len;
+        let hole = match before.first() {
+            Some(before) if before.block == 0 => Extent {
+                len: before.len + hole.len,
+                ..*before
+            },
+            _ => hole,
+        };
+        self.put_extent(volume, stream.id, &hole)?;
+        stream.sparse += hole_len;
+        stream.allocated = to;
+        Ok(())
+    }
+
+    fn add_extent(
+        &mut self,
+        volume: usize,
+        stream: &Stream,
+        at: u64,
+        run: (u64, u64),
+    ) -> Result<()> {
+        let size = u64::from(self.container.block_size);
+        let before = match at.checked_sub(1) {
+            Some(last) => self.extents(volume, stream.id, last, at)?,
+            None => Vec::new(),
+        };
+        let joined = before.first().filter(|before| {
+            before.block != 0
+                && before.start + before.len == at
+                && before.block + before.len / size == run.0
+        });
+        let extent = match joined {
+            Some(before) => Extent {
+                len: before.len + run.1 * size,
+                ..*before
+            },
+            None => Extent {
+                start: at,
+                len: run.1 * size,
+                flags: 0,
+                block: run.0,
+                crypto: stream.crypto,
+            },
+        };
+        self.put_extent(volume, stream.id, &extent)?;
+        self.add_reference(volume, stream.id, run.0, run.1)
+    }
+
+    fn write_blocks(&self, block: u64, data: &[u8]) -> Result<()> {
+        let size = u64::from(self.container.block_size);
+        Ok(self
+            .container
+            .device
+            .device()
+            .write_at(block * size, data)?)
+    }
+
+    /// One block of new content with the old bytes around the written part.
+    fn edge(
+        &self,
+        volume: usize,
+        stream: &Stream,
+        at: u64,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<Vec<u8>> {
+        let mut block = zeroed(self.container.block_size as usize)?;
+        self.volume(volume)?
+            .read_stream(stream.id, stream.size, at, &mut block)?;
+        let from = offset.saturating_sub(at) as usize;
+        let skip = at.saturating_sub(offset) as usize;
+        let source = data.get(skip..).unwrap_or_default();
+        let place = block.get_mut(from..).unwrap_or_default();
+        for (to, from) in place.iter_mut().zip(source) {
+            *to = *from;
+        }
+        Ok(block)
+    }
+
+    pub(super) fn write_stream(
+        &mut self,
+        volume: usize,
+        stream: &mut Stream,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let size = u64::from(self.container.block_size);
+        let end = offset
+            .checked_add(data.len() as u64)
+            .filter(|end| *end < i64::MAX as u64)
+            .ok_or(Error::NoSpace)?;
+        let first = offset - offset % size;
+        let last = end.next_multiple_of(size);
+        if first > stream.size && !stream.size.is_multiple_of(size) {
+            self.clear_tail(volume, stream)?;
+        }
+        self.add_hole(volume, stream, first)?;
+
+        let partial = |at: u64| at < offset || (at + size > end && at < end);
+        let mut edges: [Option<(u64, Vec<u8>)>; 2] = [None, None];
+        for (slot, at) in edges.iter_mut().zip([first, last - size]) {
+            if partial(at) {
+                *slot = Some((at, self.edge(volume, stream, at, offset, data)?));
+            }
+        }
+        let old = self.extents(volume, stream.id, first, last)?;
+        let reuse = old.first().filter(|extent| {
+            let start = extent.block + (first - extent.start.min(first)) / size;
+            extent.block != 0
+                && extent.start <= first
+                && extent.start + extent.len >= last
+                && self.space.is_fresh_run(start, (last - first) / size)
+        });
+        let reuse = reuse.map(|extent| extent.block + (first - extent.start) / size);
+        if reuse.is_none() {
+            self.punch(volume, stream, first, last)?;
+        }
+        let mut at = first;
+        while at < last {
+            let want = (last - at) / size;
+            let run = match reuse {
+                Some(block) => (block, want),
+                None => self.allocate(Owner::Volume(volume), want)?,
+            };
+            let mut step = at;
+            let stop = at + run.1 * size;
+            while step < stop {
+                let block = run.0 + (step - at) / size;
+                let edge = edges.iter().flatten().find(|(edge, _)| *edge == step);
+                if let Some((_, edge)) = edge {
+                    self.write_blocks(block, edge)?;
+                    step += size;
+                    continue;
+                }
+                let to = if edges
+                    .iter()
+                    .flatten()
+                    .any(|(edge, _)| *edge > step && *edge < stop)
+                {
+                    last - size
+                } else {
+                    stop
+                };
+                let part = data.get((step - offset) as usize..(to - offset) as usize);
+                self.write_blocks(block, part.ok_or(Error::Failed)?)?;
+                step = to;
+            }
+            if reuse.is_none() {
+                self.add_extent(volume, stream, at, run)?;
+            }
+            at = stop;
+        }
+        stream.allocated = stream.allocated.max(last);
+        stream.size = stream.size.max(end);
+        stream.written = stream.written.wrapping_add(data.len() as u64);
+        Ok(())
+    }
+
+    /// Writes zeros after the end of the data in its last block.
+    fn clear_tail(&mut self, volume: usize, stream: &mut Stream) -> Result<()> {
+        let size = u64::from(self.container.block_size);
+        let start = stream.size - stream.size % size;
+        let last = self.extents(volume, stream.id, start, start + size)?;
+        if last.first().is_none_or(|extent| extent.block == 0) {
+            return Ok(());
+        }
+        let used = (stream.size - start) as usize;
+        let mut data = zeroed(used)?;
+        self.volume(volume)?
+            .read_stream(stream.id, stream.size, start, &mut data)?;
+        self.write_stream(volume, stream, start, &data)
+    }
+
+    pub(super) fn resize_stream(
+        &mut self,
+        volume: usize,
+        stream: &mut Stream,
+        size: u64,
+    ) -> Result<()> {
+        let block = u64::from(self.container.block_size);
+        let end = size
+            .checked_next_multiple_of(block)
+            .filter(|end| *end < i64::MAX as u64);
+        let end = end.ok_or(Error::NoSpace)?;
+        if size < stream.size {
+            self.punch(volume, stream, end, u64::MAX)?;
+            stream.allocated = stream.allocated.min(end);
+            stream.size = size;
+            if !size.is_multiple_of(block) {
+                self.clear_tail(volume, stream)?;
+            }
+        } else if size > stream.size {
+            if !stream.size.is_multiple_of(block) {
+                self.clear_tail(volume, stream)?;
+            }
+            self.add_hole(volume, stream, end)?;
+            stream.size = size;
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_stream(&mut self, volume: usize, id: u64) -> Result<Stream> {
+        let count = 1u32.to_le_bytes();
+        self.edit_records(volume, &key(id, RecordKey::STREAM), Edit::Insert(&count))?;
+        Ok(Stream {
+            id,
+            ..Stream::default()
+        })
+    }
+
+    pub(super) fn remove_stream(&mut self, volume: usize, mut stream: Stream) -> Result<()> {
+        let at = key(stream.id, RecordKey::STREAM);
+        let target = self.records(volume)?;
+        if let Some(count) = self.find(&target, &at)? {
+            let count = u32_at(&count, 0)?;
+            if count > 1 {
+                let count = (count - 1).to_le_bytes();
+                return self.edit_records(volume, &at, Edit::Put(&count));
+            }
+            self.edit_records(volume, &at, Edit::Remove)?;
+        }
+        self.punch(volume, &mut stream, 0, u64::MAX)
+    }
+}

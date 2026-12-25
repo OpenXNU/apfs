@@ -7,9 +7,9 @@ const ENCRYPTED: u32 = 0x4;
 const NO_HEADER: u32 = 0x8;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct OmapKey {
-    oid: u64,
-    xid: u64,
+pub(crate) struct OmapKey {
+    pub oid: u64,
+    pub xid: u64,
 }
 
 impl Key for OmapKey {
@@ -22,6 +22,7 @@ impl Key for OmapKey {
 }
 
 pub(crate) struct Mapping {
+    pub xid: u64,
     pub block: u64,
     pub no_header: bool,
 }
@@ -50,7 +51,8 @@ pub(crate) fn lookup<D: Device>(
     };
     let (key, val) = cursor.record()?;
     let flags = u32_at(val, 0)?;
-    if OmapKey::parse(key)?.oid != oid || flags & DELETED != 0 {
+    let key = OmapKey::parse(key)?;
+    if key.oid != oid || flags & DELETED != 0 {
         return Ok(None);
     }
     if flags & ENCRYPTED != 0 {
@@ -60,6 +62,7 @@ pub(crate) fn lookup<D: Device>(
         return Err(Error::Unsupported("object size"));
     }
     Ok(Some(Mapping {
+        xid: key.xid,
         block: u64_at(val, 8)?,
         no_header: flags & NO_HEADER != 0,
     }))

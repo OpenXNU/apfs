@@ -24,10 +24,15 @@ pub(crate) struct RecordKey {
 
 impl RecordKey {
     pub const SNAPSHOT: u8 = 1;
+    pub const EXTENT_REF: u8 = 2;
     pub const INODE: u8 = 3;
     pub const XATTR: u8 = 4;
+    pub const SIBLING: u8 = 5;
+    pub const STREAM: u8 = 6;
     pub const EXTENT: u8 = 8;
     pub const DIR_ENTRY: u8 = 9;
+    pub const SNAPSHOT_NAME: u8 = 11;
+    pub const SIBLING_MAP: u8 = 12;
     pub const FILE_INFO: u8 = 13;
 
     pub fn first(id: u64, kind: u8) -> Self {
@@ -71,6 +76,7 @@ pub struct Volume<'c, D> {
     snapshot_tree: u64,
     snapshot_physical: bool,
     incompatible: u64,
+    read_only_features: u64,
     flags: u64,
     role: u16,
     used_blocks: u64,
@@ -79,7 +85,7 @@ pub struct Volume<'c, D> {
     snapshot_count: u64,
     uuid: [u8; 16],
     group: [u8; 16],
-    name: String,
+    name: [u8; 256],
 }
 
 impl<'c, D: Device> Volume<'c, D> {
@@ -90,38 +96,46 @@ impl<'c, D: Device> Volume<'c, D> {
         omap_root: Option<u64>,
     ) -> Result<Self> {
         let sb = container.read_object(block, ObjectType::Volume)?;
-        if array_at(&sb, 32)? != MAGIC {
+        Self::parse(container, &sb, xid, omap_root)
+    }
+
+    pub(crate) fn parse(
+        container: &'c Container<D>,
+        sb: &[u8],
+        xid: u64,
+        omap_root: Option<u64>,
+    ) -> Result<Self> {
+        if array_at(sb, 32)? != MAGIC {
             return Err(Error::Corrupt("volume magic"));
         }
-        let name: [u8; 256] = array_at(&sb, 704)?;
-        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
         Ok(Self {
             container,
             xid,
             omap_root: match omap_root {
                 Some(root) => root,
-                None => omap::root(container, u64_at(&sb, 128)?)?,
+                None => omap::root(container, u64_at(sb, 128)?)?,
             },
-            incompatible: u64_at(&sb, 56)?,
-            root_physical: is_physical(u32_at(&sb, 116)?),
-            snapshot_physical: is_physical(u32_at(&sb, 124)?),
-            root_tree: u64_at(&sb, 136)?,
-            snapshot_tree: u64_at(&sb, 152)?,
-            used_blocks: u64_at(&sb, 88)?,
-            file_count: u64_at(&sb, 184)?,
-            directory_count: u64_at(&sb, 192)?,
-            snapshot_count: u64_at(&sb, 216)?,
-            uuid: array_at(&sb, 240)?,
-            flags: u64_at(&sb, 264)?,
-            name: owned_str(name)?,
-            role: u16_at(&sb, 964)?,
-            group: array_at(&sb, 1008)?,
-            integrity: u64_at(&sb, 1024)?,
-            extent_tree: u64_at(&sb, 1032)?,
+            incompatible: u64_at(sb, 56)?,
+            read_only_features: u64_at(sb, 48)?,
+            root_physical: is_physical(u32_at(sb, 116)?),
+            snapshot_physical: is_physical(u32_at(sb, 124)?),
+            root_tree: u64_at(sb, 136)?,
+            snapshot_tree: u64_at(sb, 152)?,
+            used_blocks: u64_at(sb, 88)?,
+            file_count: u64_at(sb, 184)?,
+            directory_count: u64_at(sb, 192)?,
+            snapshot_count: u64_at(sb, 216)?,
+            uuid: array_at(sb, 240)?,
+            flags: u64_at(sb, 264)?,
+            name: array_at(sb, 704)?,
+            role: u16_at(sb, 964)?,
+            group: array_at(sb, 1008)?,
+            integrity: u64_at(sb, 1024)?,
+            extent_tree: u64_at(sb, 1032)?,
         })
     }
 
-    fn tree(&self, root: u64, physical: bool) -> Tree<'c, D> {
+    pub(crate) fn tree(&self, root: u64, physical: bool) -> Tree<'c, D> {
         let space = if physical {
             Space::Physical
         } else {
@@ -187,6 +201,10 @@ impl<D> Volume<'_, D> {
         Ok(())
     }
 
+    pub(crate) fn is_write_supported(&self) -> bool {
+        self.read_only_features == 0
+    }
+
     pub fn is_sealed(&self) -> bool {
         self.incompatible & SEALED != 0
     }
@@ -204,7 +222,8 @@ impl<D> Volume<'_, D> {
     }
 
     pub fn name(&self) -> &str {
-        &self.name
+        let name = self.name.split(|byte| *byte == 0).next();
+        core::str::from_utf8(name.unwrap_or_default()).unwrap_or_default()
     }
 
     pub fn role(&self) -> u16 {

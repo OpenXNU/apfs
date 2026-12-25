@@ -11,6 +11,15 @@ pub enum Error {
     Corrupt(&'static str),
     Unsupported(&'static str),
     NotFound,
+    Write,
+    Exists,
+    NotEmpty,
+    NotDirectory,
+    IsDirectory,
+    InvalidName,
+    NoSpace,
+    ReadOnly,
+    Failed,
 }
 
 impl fmt::Display for Error {
@@ -22,6 +31,17 @@ impl fmt::Display for Error {
             Self::Corrupt(what) => write!(f, "corrupt file system: {what}"),
             Self::Unsupported(what) => write!(f, "unsupported: {what}"),
             Self::NotFound => f.write_str("not found"),
+            Self::Write => f.write_str("device write failed"),
+            Self::Exists => f.write_str("already exists"),
+            Self::NotEmpty => f.write_str("directory is not empty"),
+            Self::NotDirectory => f.write_str("not a directory"),
+            Self::IsDirectory => f.write_str("is a directory"),
+            Self::InvalidName => f.write_str("invalid name"),
+            Self::NoSpace => f.write_str("no space left"),
+            Self::ReadOnly => f.write_str("read-only volume"),
+            Self::Failed => {
+                f.write_str("an earlier change failed, the container has to be reopened")
+            }
         }
     }
 }

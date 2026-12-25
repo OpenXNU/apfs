@@ -9,12 +9,12 @@ const MAX_VOLUMES: usize = 100;
 const NOT_CONTIGUOUS: u32 = 0x8000_0000;
 
 pub struct Container<D> {
-    device: D,
-    block_size: u32,
-    block_count: u64,
-    xid: u64,
-    omap_root: u64,
-    volumes: Vec<u64>,
+    pub(crate) device: D,
+    pub(crate) block_size: u32,
+    pub(crate) block_count: u64,
+    pub(crate) xid: u64,
+    pub(crate) omap_root: u64,
+    pub(crate) volumes: Vec<u64>,
     uuid: [u8; 16],
 }
 
@@ -74,7 +74,7 @@ impl<D: Device> Container<D> {
             && checksum_valid(block)
     }
 
-    fn latest_superblock(&self) -> Result<Vec<u8>> {
+    pub(crate) fn latest_superblock(&self) -> Result<Vec<u8>> {
         let first = self.read_block(0)?;
         if !self.superblock_valid(&first) {
             return Err(Error::Corrupt("container superblock"));

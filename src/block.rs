@@ -16,17 +16,41 @@ pub trait Device {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), ReadError>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteError;
+
+impl From<WriteError> for Error {
+    fn from(_: WriteError) -> Self {
+        Self::Write
+    }
+}
+
+/// `flush` returns after every earlier write has reached stable storage.
+pub trait DeviceMut: Device {
+    fn write_at(&self, offset: u64, data: &[u8]) -> core::result::Result<(), WriteError>;
+    fn flush(&self) -> core::result::Result<(), WriteError>;
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ObjectType {
     Container = 0x01,
     TreeRoot = 0x02,
     TreeNode = 0x03,
+    Space = 0x05,
+    ChunkInfo = 0x07,
+    FreeQueue = 0x09,
     Omap = 0x0b,
+    CheckpointMap = 0x0c,
     Volume = 0x0d,
+    Records = 0x0e,
+    ExtentRefs = 0x0f,
+    SnapshotMeta = 0x10,
+    OmapSnapshot = 0x13,
     Integrity = 0x1e,
 }
 
-const PHYSICAL: u32 = 0x4000_0000;
+pub(crate) const PHYSICAL: u32 = 0x4000_0000;
+pub(crate) const EPHEMERAL: u32 = 0x8000_0000;
 const STORAGE_MASK: u32 = 0xc000_0000;
 
 pub(crate) fn is_physical(object_type: u32) -> bool {
@@ -75,11 +99,36 @@ pub(crate) fn terminated(bytes: &[u8]) -> Result<&[u8]> {
     }
 }
 
-pub(crate) fn checksum_valid(block: &[u8]) -> bool {
+pub(crate) fn put<const N: usize>(data: &mut [u8], at: usize, value: [u8; N]) -> Result<()> {
+    let place = data.get_mut(at..).and_then(|tail| tail.first_chunk_mut());
+    *place.ok_or(Error::Corrupt("truncated record"))? = value;
+    Ok(())
+}
+
+pub(crate) fn put_u16(data: &mut [u8], at: usize, value: u16) -> Result<()> {
+    put(data, at, value.to_le_bytes())
+}
+
+pub(crate) fn put_u32(data: &mut [u8], at: usize, value: u32) -> Result<()> {
+    put(data, at, value.to_le_bytes())
+}
+
+pub(crate) fn put_u64(data: &mut [u8], at: usize, value: u64) -> Result<()> {
+    put(data, at, value.to_le_bytes())
+}
+
+/// Fills in the header of an object and its checksum.
+pub(crate) fn finish(data: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u32) -> Result<()> {
+    put_u64(data, 8, oid)?;
+    put_u64(data, 16, xid)?;
+    put_u32(data, 24, kind)?;
+    put_u32(data, 28, subtype)?;
+    let sum = checksum(data.get(8..).unwrap_or_default());
+    put_u64(data, 0, sum)
+}
+
+fn checksum(body: &[u8]) -> u64 {
     const MOD: u64 = 0xffff_ffff;
-    let Some((stored, body)) = block.split_first_chunk::<8>() else {
-        return false;
-    };
     let (lo, hi) = body
         .as_chunks::<4>()
         .0
@@ -90,7 +139,13 @@ pub(crate) fn checksum_valid(block: &[u8]) -> bool {
         });
     let first = MOD - (lo + hi) % MOD;
     let second = MOD - (lo + first) % MOD;
-    u64::from_le_bytes(*stored) == second << 32 | first
+    second << 32 | first
+}
+
+pub(crate) fn checksum_valid(block: &[u8]) -> bool {
+    block
+        .split_first_chunk::<8>()
+        .is_some_and(|(stored, body)| u64::from_le_bytes(*stored) == checksum(body))
 }
 
 pub(crate) fn has_type(block: &[u8], want: ObjectType) -> bool {

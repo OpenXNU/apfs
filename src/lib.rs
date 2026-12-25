@@ -22,12 +22,14 @@ mod omap;
 mod seal;
 mod tree;
 mod volume;
+mod write;
 
-pub use block::{Device, ReadError};
+pub use block::{Device, DeviceMut, ReadError, WriteError};
 pub use container::Container;
 pub use error::{Error, Result};
 pub use file::{DirEntry, FileKind, Inode, ReadDir, Xattrs};
 pub use seal::SealReport;
 pub use volume::{Snapshot, Snapshots, Volume};
+pub use write::{Attributes, Filesystem, NewFile, NewVolume, Overlay};
 
 pub const ROOT_INODE: u64 = 2;
