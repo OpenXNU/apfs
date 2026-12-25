@@ -1982,6 +1982,25 @@ set_limit(struct volume *volume, enum limit limit, const void *data, vfs_context
 }
 
 static int
+swap_flags(struct node *node, struct fsioc_cas_bsdflags *swap)
+{
+	if (!node->volume->writable) {
+		return EROFS;
+	}
+	struct apfs_fs *fs = enter(node->volume);
+	struct apfs_changes changes = { .flags = swap->new_flags, .set = APFS_SET_FLAGS };
+	int error = 0;
+	swap->actual_flags = node->attributes.flags;
+	if (swap->actual_flags == swap->expected_flags) {
+		error = apfs_set_attributes(fs, &node->volume->target, node->attributes.id, &changes, apfs_now());
+		if (error == 0) {
+			error = refresh(node);
+		}
+	}
+	return leave(node->volume, error);
+}
+
+static int
 read_ahead(struct node *node, const struct radvisory *range)
 {
 	uint64_t start = (uint64_t)range->ra_offset - (uint64_t)range->ra_offset % CHUNK_SIZE;
@@ -2012,6 +2031,8 @@ op_ioctl(struct vnop_ioctl_args *ap)
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
 		return commit(node->volume, false);
+	case FSIOC_CAS_BSDFLAGS:
+		return swap_flags(node, (struct fsioc_cas_bsdflags *)ap->a_data);
 	case F_FREEZE_FS:
 	case F_THAW_FS:
 		return node->volume->writable ? ENOTSUP : 0;
