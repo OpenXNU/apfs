@@ -36,6 +36,7 @@ unsafe extern "C" {
     fn apfs_alloc(size: usize) -> *mut c_void;
     fn apfs_free(data: *mut c_void, size: usize);
     fn apfs_panic() -> !;
+    fn apfs_log_error(text: *const u8, len: usize);
     fn read_random(data: *mut u8, len: u32);
 }
 
@@ -287,6 +288,11 @@ pub unsafe extern "C" fn apfs_close(fs: *mut Fs) -> c_int {
 #[unsafe(no_mangle)]
 pub extern "C" fn apfs_commit(fs: &mut Fs, clean: bool) -> c_int {
     let result = if clean { fs.close() } else { fs.commit() };
+    if let (Err(_), Some(cause)) = (&result, fs.failure()) {
+        let text = alloc::format!("{cause}");
+        // SAFETY: the text is only read during the call.
+        unsafe { apfs_log_error(text.as_ptr(), text.len()) }
+    }
     status(result.map_err(errno))
 }
 
@@ -929,6 +935,32 @@ pub unsafe extern "C" fn apfs_set_xattr(
         fs.set_xattr(volume, id, name, data, now).map_err(errno)
     };
     status(set())
+}
+
+/// Writes a part of an attribute and keeps the rest.
+///
+/// # Safety
+/// `name` and `data` must be readable for their lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_write_xattr(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    name: *const c_char,
+    name_len: usize,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let mut write = || {
+        let volume = target.change()?;
+        let name = unsafe { text(name, name_len) }?;
+        let data = unsafe { slice::from_raw_parts(data, len) };
+        fs.write_xattr(volume, id, name, offset, data, now)
+            .map_err(errno)
+    };
+    status(write())
 }
 
 /// # Safety

@@ -54,7 +54,7 @@ pub struct Filesystem<D> {
     xid: u64,
     now: u64,
     dirty: bool,
-    failed: bool,
+    failure: Option<Error>,
     /// Old keybags, which have to be gone from the disk after the next commit.
     stale: Vec<Run>,
 }
@@ -104,7 +104,7 @@ impl<D: DeviceMut> Filesystem<D> {
             xid,
             now: 0,
             dirty: false,
-            failed: false,
+            failure: None,
             stale: Vec::new(),
         })
     }
@@ -146,6 +146,10 @@ impl<D: DeviceMut> Filesystem<D> {
         self.space.available()
     }
 
+    pub fn failure(&self) -> Option<Error> {
+        self.failure
+    }
+
     pub fn has_changes(&self) -> bool {
         self.dirty
     }
@@ -156,7 +160,7 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     fn begin_container(&mut self, now: u64, blocks: u64) -> Result<()> {
-        if self.failed {
+        if self.failure.is_some() {
             return Err(Error::Failed);
         }
         if let Some(error) = self.read_only {
@@ -181,7 +185,7 @@ impl<D: DeviceMut> Filesystem<D> {
     fn run<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.dirty = true;
         let result = change(self);
-        self.failed = result.is_err();
+        self.failure = result.as_ref().err().copied();
         result
     }
 
@@ -295,14 +299,14 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn commit(&mut self) -> Result<()> {
-        if self.failed {
+        if self.failure.is_some() {
             return Err(Error::Failed);
         }
         if !self.dirty {
             return Ok(());
         }
         let result = self.write_transaction().and_then(|()| self.wipe_stale());
-        self.failed = result.is_err();
+        self.failure = result.as_ref().err().copied();
         result
     }
 

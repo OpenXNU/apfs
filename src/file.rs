@@ -65,7 +65,7 @@ pub struct Inode {
     pub changed: u64,
     pub accessed: u64,
     pub(crate) stream: u64,
-    compressed: Option<Compressed>,
+    pub(crate) compressed: Option<Compressed>,
 }
 
 impl Inode {
@@ -407,9 +407,16 @@ impl<'c, D: Device> Volume<'c, D> {
             .next(|_, val| Inode::parse(id, val))
             .unwrap_or(Err(Error::NotFound))?;
         if inode.is_compressed() && inode.kind == FileKind::Regular {
-            let header = Compressed::parse(&self.xattr(id, HEADER_XATTR)?)?;
-            inode.size = header.size;
-            inode.compressed = Some(header);
+            // The flag can be set before the header is written, until then the file is plain.
+            match self.xattr(id, HEADER_XATTR) {
+                Ok(header) => {
+                    let header = Compressed::parse(&header)?;
+                    inode.size = header.size;
+                    inode.compressed = Some(header);
+                }
+                Err(Error::NotFound) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(inode)
     }

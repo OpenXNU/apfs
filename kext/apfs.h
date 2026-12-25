@@ -169,6 +169,8 @@ int apfs_set_attributes(struct apfs_fs *fs, const struct apfs_target *target, ui
     const struct apfs_changes *changes, uint64_t now);
 int apfs_set_xattr(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const char *name,
     size_t name_len, const void *data, size_t len, uint64_t now);
+int apfs_write_xattr(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const char *name,
+    size_t name_len, uint64_t offset, const void *data, size_t len, uint64_t now);
 
 int apfs_snapshots(const struct apfs_fs *fs, const struct apfs_target *target, apfs_entry_fn *callback, void *context);
 int apfs_create_snapshot(struct apfs_fs *fs, const struct apfs_target *target, const char *name, size_t len,
@@ -184,6 +186,7 @@ int apfs_set_root_snapshot(struct apfs_fs *fs, const struct apfs_target *target,
 void *apfs_alloc(size_t size);
 void apfs_free(void *data, size_t size);
 void apfs_panic(void) __attribute__((noreturn));
+void apfs_log_error(const char *text, size_t len);
 
 int apfs_register(void);
 uint64_t apfs_now(void);

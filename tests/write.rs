@@ -738,7 +738,7 @@ fn deletion_survives_power_loss(name: &str, encrypted: bool) {
         for volume in 0..2 {
             let name = format!("file {step}");
             let id = fs.create(volume, 2, &name, &file(0o100644), NOW).unwrap();
-            fs.write(volume, id, 0, &[step as u8 + 1; 4096], NOW)
+            fs.write(volume, id, 0, &[(step as u8).wrapping_add(1); 4096], NOW)
                 .unwrap();
         }
         if step % 1000 == 500 {
@@ -1546,4 +1546,72 @@ fn changes_a_container_made_by_macos() {
     }
     fs.close().unwrap();
     check("deleted snapshots");
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn a_compression_flag_without_its_header_is_ignored() {
+    let (image, disk) = Image::new("flag", 64, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "file", &file(0o100644), NOW).unwrap();
+    fs.write(0, id, 0, b"old text", NOW).unwrap();
+    let flags = Attributes {
+        flags: Some(0x20),
+        ..Attributes::default()
+    };
+    fs.set_attributes(0, id, &flags, NOW).unwrap();
+    let read = |fs: &Filesystem<Disk<'_>>| {
+        let volume = fs.volume(0).unwrap();
+        let inode = volume.inode(id).unwrap();
+        let mut data = vec![0; inode.size as usize];
+        assert_eq!(volume.read(&inode, 0, &mut data).unwrap(), data.len());
+        data
+    };
+    assert_eq!(read(&fs), b"old text");
+    fs.write(0, id, 0, b"new", NOW).unwrap();
+    assert_eq!(read(&fs), b"new text");
+    fs.resize(0, id, 0, NOW).unwrap();
+    assert_eq!(read(&fs), b"");
+    let mut header = b"fpmc\x03\0\0\0\x05\0\0\0\0\0\0\0\xff".to_vec();
+    header.extend(b"small");
+    fs.set_xattr(0, id, "com.apple.decmpfs", &header, NOW)
+        .unwrap();
+    assert_eq!(read(&fs), b"small");
+    fs.write(0, id, 0, b"S", NOW).unwrap();
+    assert_eq!(read(&fs), b"Small");
+    fs.close().unwrap();
+    image.check(&disk, "compression flag");
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn attributes_can_be_written_in_parts() {
+    const PART: usize = 1 << 16;
+    let (image, disk) = Image::new("parts", 64, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "file", &file(0o100644), NOW).unwrap();
+    let name = "com.apple.ResourceFork";
+    let mut want = Vec::new();
+    let mut write = |fs: &mut Filesystem<Disk<'_>>, at: usize, data: &[u8]| {
+        fs.write_xattr(0, id, name, at as u64, data, NOW).unwrap();
+        want.resize(want.len().max(at + data.len()), 0);
+        want[at..at + data.len()].copy_from_slice(data);
+        assert!(fs.volume(0).unwrap().xattr(id, name).unwrap() == want);
+    };
+    write(&mut fs, 10, b"small");
+    write(&mut fs, 0, b"head");
+    for index in 0..40 {
+        let data = vec![index as u8 + 1; PART - 7];
+        write(&mut fs, 260 + index * PART, &data);
+        if index % 9 == 0 {
+            fs.commit().unwrap();
+        }
+    }
+    write(&mut fs, 0, b"header");
+    write(&mut fs, 5 * PART + 1, &[0xee; 3 * PART]);
+    fs.close().unwrap();
+    image.check(&disk, "attribute parts");
+    fs.remove_xattr(0, id, name, NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "attribute removed");
 }

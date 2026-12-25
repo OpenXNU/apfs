@@ -647,6 +647,9 @@ impl<D: DeviceMut> Filesystem<D> {
             return Ok(());
         }
         let source = self.volume(volume)?.inode(inode.id)?;
+        if source.compressed.is_none() {
+            return Ok(());
+        }
         let mut stream = self.file_stream(volume, inode)?;
         let mut at = 0;
         while at < source.size {
@@ -710,6 +713,54 @@ impl<D: DeviceMut> Filesystem<D> {
         self.run(|fs| {
             fs.drop_xattr(volume, id, name)?;
             fs.put_xattr(volume, id, name, data, 0)?;
+            fs.note_xattr(volume, id, name, true)
+        })
+    }
+
+    /// Writes a part of an attribute and keeps the rest, which matters for resource forks.
+    pub fn write_xattr(
+        &mut self,
+        volume: usize,
+        id: u64,
+        name: &str,
+        offset: u64,
+        data: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        let key = named_key(id, RecordKey::XATTR, name);
+        let old = self.find(&self.records(volume)?, &key)?;
+        let stream = match &old {
+            Some(val) if u16_at(val, 0)? & XATTR_STREAM != 0 => {
+                let raw = val.get(12..).unwrap_or_default();
+                Some(Stream::parse(u64_at(val, 4)?, raw)?)
+            }
+            _ => None,
+        };
+        let (Some(mut val), Some(mut stream)) = (old, stream) else {
+            let mut whole = match self.volume(volume)?.xattr(id, name) {
+                Err(Error::NotFound) => Vec::new(),
+                old => old?,
+            };
+            let start = usize::try_from(offset).map_err(|_| Error::NoSpace)?;
+            let end = start.checked_add(data.len()).ok_or(Error::NoSpace)?;
+            if end > whole.len() {
+                let more = end - whole.len();
+                whole.try_reserve(more).map_err(|_| Error::OutOfMemory)?;
+                whole.resize(end, 0);
+            }
+            whole
+                .get_mut(start..end)
+                .ok_or(Error::NoSpace)?
+                .copy_from_slice(data);
+            return self.set_xattr(volume, id, name, &whole, now);
+        };
+        let blocks = data.len() as u64 / u64::from(self.container.block_size) + 2;
+        self.begin(volume, now, blocks)?;
+        self.run(|fs| {
+            fs.write_stream(volume, &mut stream, offset, data)?;
+            val.truncate(12);
+            val.extend(stream.encode());
+            fs.edit_records(volume, &key, Edit::Put(&val))?;
             fs.note_xattr(volume, id, name, true)
         })
     }

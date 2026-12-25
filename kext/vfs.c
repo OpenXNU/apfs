@@ -124,6 +124,12 @@ apfs_free(void *data, size_t size)
 }
 
 void
+apfs_log_error(const char *text, size_t len)
+{
+	printf("apfs: %.*s\n", (int)len, text);
+}
+
+void
 apfs_panic(void)
 {
 	panic("apfs: internal error");
@@ -956,12 +962,29 @@ resize_file(vnode_t vp, uint64_t size)
 	return error;
 }
 
-static int
-change_attributes(struct node *node, const struct apfs_changes *changes)
+/* The compression flag and header decide what a file contains. */
+static void
+content_changed(vnode_t vp, uint64_t old, bool compressed)
 {
+	struct node *node = vnode_fsnode(vp);
+	uint64_t size = node->attributes.size;
+	if (vnode_isreg(vp) && (size != old || node->attributes.compressed != compressed)) {
+		ubc_setsize(vp, (off_t)size);
+		drop_pages(vp, 0, MAX(size, old));
+	}
+}
+
+static int
+change_attributes(vnode_t vp, const struct apfs_changes *changes)
+{
+	struct node *node = vnode_fsnode(vp);
+	uint64_t size = node->attributes.size;
+	bool compressed = node->attributes.compressed;
 	struct apfs_fs *fs = enter(node->volume);
 	int error = apfs_set_attributes(fs, &node->volume->target, node->attributes.id, changes, apfs_now());
-	return leave(node->volume, error ? error : refresh(node));
+	error = leave(node->volume, error ? error : refresh(node));
+	content_changed(vp, size, compressed);
+	return error;
 }
 
 static int
@@ -1024,7 +1047,7 @@ op_write(struct vnop_write_args *ap)
 			.mode = node->attributes.mode & ~(S_ISUID | S_ISGID),
 			.set = APFS_SET_MODE,
 		};
-		error = change_attributes(node, &changes);
+		error = change_attributes(vp, &changes);
 	}
 	if (error == 0 && (ap->a_ioflag & IO_SYNC)) {
 		error = commit(node->volume, false);
@@ -1073,7 +1096,7 @@ set_attributes(vnode_t vp, struct vnode_attr *va)
 	CHANGE(va_modify_time, APFS_SET_MODIFIED, modified, from_time(&va->va_modify_time))
 	CHANGE(va_access_time, APFS_SET_ACCESSED, accessed, from_time(&va->va_access_time))
 #undef CHANGE
-	return changes.set != 0 ? change_attributes(node, &changes) : 0;
+	return changes.set != 0 ? change_attributes(vp, &changes) : 0;
 }
 
 static int
@@ -1873,13 +1896,21 @@ op_listxattr(struct vnop_listxattr_args *ap)
 	return send(&transfer, ap->a_uio, ap->a_size, true, error);
 }
 
+/* No data removes the attribute. A part of it is written without changing the rest. */
 static int
-change_xattr(struct node *node, const char *name, const void *data, size_t len)
+change_xattr(vnode_t vp, const char *name, const void *data, size_t len, uint64_t offset, bool part)
 {
+	struct node *node = vnode_fsnode(vp);
+	struct apfs_target *target = &node->volume->target;
+	uint64_t size = node->attributes.size;
+	bool compressed = node->attributes.compressed;
 	struct apfs_fs *fs = enter(node->volume);
-	int error = apfs_set_xattr(fs, &node->volume->target, node->attributes.id, name, strlen(name), data, len,
-	    apfs_now());
-	return leave(node->volume, error ? error : refresh(node));
+	int error = part ?
+	    apfs_write_xattr(fs, target, node->attributes.id, name, strlen(name), offset, data, len, apfs_now()) :
+	    apfs_set_xattr(fs, target, node->attributes.id, name, strlen(name), data, len, apfs_now());
+	error = leave(node->volume, error ? error : refresh(node));
+	content_changed(vp, size, compressed);
+	return error;
 }
 
 static int
@@ -1889,6 +1920,8 @@ op_setxattr(struct vnop_setxattr_args *ap)
 	struct transfer old = { 0 };
 	size_t offset = (size_t)uio_offset(ap->a_uio);
 	size_t len = (size_t)uio_resid(ap->a_uio);
+	bool part = offset != 0 || strcmp(ap->a_name, "com.apple.ResourceFork") == 0;
+	int error = 0;
 
 	if (!node->volume->writable) {
 		return EROFS;
@@ -1899,37 +1932,33 @@ op_setxattr(struct vnop_setxattr_args *ap)
 	if (offset > MAX_XATTR || len > MAX_XATTR - offset) {
 		return E2BIG;
 	}
-	int error = read_xattr(node, ap->a_name, &old);
-	if (error == 0) {
-		error = old.error;
+	if (ap->a_options & (XATTR_CREATE | XATTR_REPLACE)) {
+		error = read_xattr(node, ap->a_name, &old);
+		if (error == 0) {
+			error = old.error;
+		}
+		if (error == 0 && (ap->a_options & XATTR_CREATE)) {
+			error = EEXIST;
+		}
+		if (error == ENOATTR && !(ap->a_options & XATTR_REPLACE)) {
+			error = 0;
+		}
+		if (old.data != NULL) {
+			IOFree(old.data, old.size);
+		}
 	}
-	if (error == 0 && (ap->a_options & XATTR_CREATE)) {
-		error = EEXIST;
-	}
-	if (error == ENOATTR && !(ap->a_options & XATTR_REPLACE)) {
-		error = 0;
-	}
-	size_t kept = offset == 0 ? 0 : old.size;
-	size_t size = MAX(offset + len, kept);
-	char *data = error ? NULL : IOMalloc(size + 1);
+	char *data = error ? NULL : IOMalloc(len + 1);
 	if (error == 0 && data == NULL) {
 		error = ENOMEM;
 	}
 	if (error == 0) {
-		bzero(data, size + 1);
-		if (kept > 0) {
-			memcpy(data, old.data, kept);
-		}
-		error = len == 0 ? 0 : uiomove(data + offset, (int)len, ap->a_uio);
+		error = len == 0 ? 0 : uiomove(data, (int)len, ap->a_uio);
 	}
 	if (error == 0) {
-		error = change_xattr(node, ap->a_name, data, size);
+		error = change_xattr(ap->a_vp, ap->a_name, data, len, offset, part);
 	}
 	if (data != NULL) {
-		IOFree(data, size + 1);
-	}
-	if (old.data != NULL) {
-		IOFree(old.data, old.size);
+		IOFree(data, len + 1);
 	}
 	return error;
 }
@@ -1946,7 +1975,7 @@ op_removexattr(struct vnop_removexattr_args *ap)
 	if (hidden(&transfer, ap->a_name, strlen(ap->a_name))) {
 		return EPERM;
 	}
-	int error = change_xattr(node, ap->a_name, NULL, 0);
+	int error = change_xattr(ap->a_vp, ap->a_name, NULL, 0, 0, false);
 	return error == ENOENT ? ENOATTR : error;
 }
 
