@@ -36,7 +36,6 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define SNAPSHOTS_ID 6
 #define SNAPSHOT_ID (1ull << 63)
 #define ROLE_DATA 0x40
-#define ROLE_VM 0x08
 #define FIRMLINK_FLAG 0x00800000
 #define META_SIZE 4096
 #define CHUNK_SIZE (64 * 1024)
@@ -2013,6 +2012,9 @@ op_ioctl(struct vnop_ioctl_args *ap)
 	case F_FULLFSYNC:
 	case F_BARRIERFSYNC:
 		return commit(node->volume, false);
+	case F_FREEZE_FS:
+	case F_THAW_FS:
+		return node->volume->writable ? ENOTSUP : 0;
 	case F_RDADVISE:
 		return read_ahead(node, (const struct radvisory *)ap->a_data);
 	case FSIOC_GET_GRAFT_INFO:
@@ -2495,7 +2497,8 @@ static int
 mount_role(mount_t mp, const fs_role_mount_args_t *args)
 {
 	struct volume *from = vfs_fsprivate(args->root_mp);
-	uint16_t role = args->mount_role == VFS_DATA_ROLE ? ROLE_DATA : args->mount_role == VFS_VM_ROLE ? ROLE_VM : 0;
+	const uint32_t known = VFS_DATA_ROLE | VFS_VM_ROLE | VFS_PREBOOT_ROLE | VFS_RECOVERY_ROLE;
+	uint16_t role = (args->mount_role & ~known) == 0 ? (uint16_t)args->mount_role : 0;
 	struct apfs_target target = { 0 };
 	char name[32];
 	uint32_t dev;
@@ -2683,13 +2686,20 @@ fs_getattr(mount_t mp, struct vfs_attr *fa, __unused vfs_context_t context)
 		uint32_t format = VOL_CAP_FMT_PERSISTENTOBJECTIDS | VOL_CAP_FMT_SYMBOLICLINKS | VOL_CAP_FMT_HARDLINKS |
 		    VOL_CAP_FMT_SPARSE_FILES | VOL_CAP_FMT_CASE_PRESERVING | VOL_CAP_FMT_FAST_STATFS |
 		    VOL_CAP_FMT_2TB_FILESIZE | VOL_CAP_FMT_HIDDEN_FILES | VOL_CAP_FMT_DECMPFS_COMPRESSION |
-		    VOL_CAP_FMT_64BIT_OBJECT_IDS;
+		    VOL_CAP_FMT_64BIT_OBJECT_IDS | VOL_CAP_FMT_SHARED_SPACE;
+		if (!uuid_is_null(info->group)) {
+			format |= VOL_CAP_FMT_VOL_GROUPS;
+		}
+		if (info->sealed) {
+			format |= VOL_CAP_FMT_SEALED;
+		}
 		if (!info->case_insensitive) {
 			format |= VOL_CAP_FMT_CASE_SENSITIVE;
 		}
 		bzero(&fa->f_capabilities, sizeof(fa->f_capabilities));
 		fa->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = format;
-		fa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] = format | VOL_CAP_FMT_CASE_SENSITIVE;
+		fa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] = format | VOL_CAP_FMT_CASE_SENSITIVE |
+		    VOL_CAP_FMT_VOL_GROUPS | VOL_CAP_FMT_SEALED;
 		fa->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT |
 		    VOL_CAP_INT_CLONE;
 		fa->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT |
