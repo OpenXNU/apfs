@@ -169,6 +169,7 @@ public:
 	void set_locked(uint32_t index, bool locked);
 	int role(uint32_t index, uint16_t *role);
 	int find(uint16_t role, const uint8_t *group, uint32_t *index, uint32_t *dev, char *name, size_t size);
+	bool name(uint32_t index, char *name, size_t size);
 	OSDictionary *copy_space();
 	IOReturn manage_users(uint32_t selector, IOExternalMethodArguments *args);
 	IOReturn check_secret(const struct secret_request *request, uint8_t *user);
@@ -724,6 +725,23 @@ AppleAPFSContainer::find(uint16_t role, const uint8_t *group, uint32_t *index, u
 	return error;
 }
 
+bool
+AppleAPFSContainer::name(uint32_t index, char *name, size_t size)
+{
+	bool found = false;
+	IOLockLock(lock);
+	for (unsigned i = 0; !found && i < volumes->getCount(); i++) {
+		AppleAPFSVolume *volume = (AppleAPFSVolume *)volumes->getObject(i);
+		OSString *device = OSDynamicCast(OSString, volume->getProperty(kIOBSDNameKey));
+		if (volume->info.index == index && device != NULL) {
+			strlcpy(name, device->getCStringNoCopy(), size);
+			found = true;
+		}
+	}
+	IOLockUnlock(lock);
+	return found;
+}
+
 /* Programs hand over the number of a credential context rather than the password itself. */
 static void
 resolve_secret(char *secret, uint64_t *len)
@@ -1252,6 +1270,12 @@ apfs_media_find(struct apfs_container *shared, uint16_t role, const uint8_t grou
     char *name, size_t size)
 {
 	return ((AppleAPFSContainer *)shared->owner)->find(role, group, index, dev, name, size);
+}
+
+extern "C" bool
+apfs_media_name(struct apfs_container *shared, uint32_t index, char *name, size_t size)
+{
+	return ((AppleAPFSContainer *)shared->owner)->name(index, name, size);
 }
 
 extern "C" void

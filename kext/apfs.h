@@ -190,6 +190,7 @@ void apfs_media_set_locked(struct apfs_container *container, uint32_t index, boo
 bool apfs_is_mounted(const struct apfs_container *container, uint32_t index);
 void apfs_media_release(struct apfs_container *container);
 /* The volume with a role. System and data volumes have to be in the group, unless it is zero. */
+bool apfs_media_name(struct apfs_container *container, uint32_t index, char *name, size_t size);
 int apfs_media_find(struct apfs_container *container, uint16_t role, const uint8_t group[16], uint32_t *index,
     uint32_t *dev, char *name, size_t size);
 

@@ -2597,6 +2597,13 @@ fs_mount(mount_t mp, vnode_t device, user_addr_t data, vfs_context_t context)
 	}
 
 	publish_volume(volume, mp, (int32_t)dev);
+	/* The kernel calls the root file system "root_device", which is not a disk to user space. */
+	char name[32];
+	if ((vfs_flags(mp) & MNT_ROOTFS) && volume->container != &volume->own &&
+	    apfs_media_name(volume->container, volume->target.index, name, sizeof(name))) {
+		struct vfsstatfs *stat = vfs_statfs(mp);
+		snprintf(stat->f_mntfromname, sizeof(stat->f_mntfromname), "/dev/%s", name);
+	}
 	return 0;
 }
 
