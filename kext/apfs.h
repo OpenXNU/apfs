@@ -4,17 +4,31 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 struct apfs_mount;
 struct apfs_inode;
 
+struct apfs_device {
+	int (*read)(struct apfs_device *device, uint64_t offset, void *buf, size_t len);
+};
+
 struct apfs_info {
 	uint64_t blocks;
+	uint64_t used;
 	uint64_t files;
 	uint64_t directories;
 	uint32_t block_size;
 	uint32_t index;
+	uint16_t role;
 	bool case_insensitive;
+	bool sealed;
+	bool encrypted;
 	uint8_t uuid[16];
+	uint8_t group[16];
+	uint8_t container[16];
 	char name[256];
 };
 
@@ -38,7 +52,10 @@ struct apfs_attributes {
 typedef bool apfs_entry_fn(void *context, const char *name, size_t len, uint64_t id, uint8_t kind);
 typedef bool apfs_name_fn(void *context, const char *name, size_t len);
 
-int apfs_open(void *device, int index, struct apfs_info *info, struct apfs_mount **out);
+typedef void apfs_volume_fn(void *context, const struct apfs_info *info);
+
+int apfs_scan(struct apfs_device *device, struct apfs_info *info, apfs_volume_fn *callback, void *context);
+int apfs_open(struct apfs_device *device, int index, struct apfs_info *info, struct apfs_mount **out);
 void apfs_close(struct apfs_mount *mount);
 int apfs_inode_open(const struct apfs_mount *mount, uint64_t id, struct apfs_attributes *attributes, struct apfs_inode **out);
 void apfs_inode_close(struct apfs_inode *inode);
@@ -51,5 +68,11 @@ int apfs_xattrs(const struct apfs_mount *mount, uint64_t id, apfs_name_fn *callb
 
 void *apfs_alloc(size_t size);
 void apfs_free(void *data, size_t size);
-int apfs_device_read(void *device, uint64_t offset, void *buf, size_t len);
 void apfs_panic(void) __attribute__((noreturn));
+
+int apfs_register(void);
+int apfs_media_index(uint32_t dev);
+
+#ifdef __cplusplus
+}
+#endif

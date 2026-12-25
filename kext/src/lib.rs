@@ -23,7 +23,6 @@ const ROLE_SYSTEM: u16 = 1;
 unsafe extern "C" {
     fn apfs_alloc(size: usize) -> *mut c_void;
     fn apfs_free(data: *mut c_void, size: usize);
-    fn apfs_device_read(device: *mut c_void, offset: u64, buf: *mut u8, len: usize) -> c_int;
     fn apfs_panic() -> !;
 }
 
@@ -51,12 +50,17 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
     unsafe { apfs_panic() }
 }
 
-struct Disk(*mut c_void);
+#[repr(C)]
+pub struct RawDevice {
+    read: unsafe extern "C" fn(*mut RawDevice, offset: u64, buf: *mut u8, len: usize) -> c_int,
+}
+
+struct Disk(*mut RawDevice);
 
 impl Device for Disk {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), ReadError> {
-        // SAFETY: the mount keeps the device vnode alive, and buf is writable for its length.
-        match unsafe { apfs_device_read(self.0, offset, buf.as_mut_ptr(), buf.len()) } {
+        // SAFETY: the caller keeps the device alive, and buf is writable for its length.
+        match unsafe { ((*self.0).read)(self.0, offset, buf.as_mut_ptr(), buf.len()) } {
             0 => Ok(()),
             _ => Err(ReadError),
         }
@@ -81,13 +85,62 @@ impl Drop for Mount {
 #[repr(C)]
 pub struct Info {
     blocks: u64,
+    used: u64,
     files: u64,
     directories: u64,
     block_size: u32,
     index: u32,
+    role: u16,
     case_insensitive: bool,
+    sealed: bool,
+    encrypted: bool,
     uuid: [u8; 16],
+    group: [u8; 16],
+    container: [u8; 16],
     name: [u8; 256],
+}
+
+impl Info {
+    fn of_container(container: &Container<Disk>) -> Self {
+        Self {
+            blocks: container.block_count(),
+            used: 0,
+            files: 0,
+            directories: 0,
+            block_size: container.block_size(),
+            index: 0,
+            role: 0,
+            case_insensitive: false,
+            sealed: false,
+            encrypted: false,
+            uuid: [0; 16],
+            group: [0; 16],
+            container: *container.uuid(),
+            name: [0; 256],
+        }
+    }
+
+    fn of_volume(container: &Container<Disk>, index: usize, volume: &Volume<'_, Disk>) -> Self {
+        let mut info = Self {
+            used: volume.used_blocks(),
+            files: volume.file_count(),
+            directories: volume.directory_count(),
+            index: index as u32,
+            role: volume.role(),
+            case_insensitive: volume.is_case_insensitive(),
+            sealed: volume.is_sealed(),
+            encrypted: volume.is_encrypted(),
+            uuid: *volume.uuid(),
+            group: *volume.group(),
+            ..Self::of_container(container)
+        };
+        info.name
+            .iter_mut()
+            .take(255)
+            .zip(volume.name().bytes())
+            .for_each(|(to, from)| *to = from);
+        info
+    }
 }
 
 #[repr(C)]
@@ -137,7 +190,7 @@ unsafe fn text<'a>(name: *const c_char, len: usize) -> Result<&'a str, c_int> {
     str::from_utf8(unsafe { slice::from_raw_parts(name.cast(), len) }).map_err(|_| EILSEQ)
 }
 
-fn open(device: *mut c_void, wanted: Option<usize>, info: &mut Info) -> Result<Box<Mount>, c_int> {
+fn open(device: *mut RawDevice, wanted: Option<usize>, info: &mut Info) -> Result<Box<Mount>, c_int> {
     let container = Box::into_raw(Box::new(Container::open(Disk(device)).map_err(errno)?));
     // SAFETY: the container stays allocated until Mount is dropped or the error path below runs.
     let shared: &'static Container<Disk> = unsafe { &*container };
@@ -153,19 +206,7 @@ fn open(device: *mut c_void, wanted: Option<usize>, info: &mut Info) -> Result<B
             return Err(errno(error));
         }
     };
-    info.blocks = shared.block_count();
-    info.files = volume.file_count();
-    info.directories = volume.directory_count();
-    info.block_size = shared.block_size();
-    info.index = index as u32;
-    info.case_insensitive = volume.is_case_insensitive();
-    info.uuid = *volume.uuid();
-    info.name = [0; 256];
-    info.name
-        .iter_mut()
-        .take(255)
-        .zip(volume.name().bytes())
-        .for_each(|(to, from)| *to = from);
+    *info = Info::of_volume(shared, index, &volume);
     Ok(Box::new(Mount {
         volume: ManuallyDrop::new(volume),
         container,
@@ -191,10 +232,32 @@ fn pick(container: &'static Container<Disk>) -> apfs::Result<(usize, Volume<'sta
 }
 
 /// # Safety
+/// `device` must be valid, `info` writable, and `callback` must accept `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_scan(
+    device: *mut RawDevice,
+    info: *mut Info,
+    callback: unsafe extern "C" fn(context: *mut c_void, info: *const Info),
+    context: *mut c_void,
+) -> c_int {
+    let container = match Container::open(Disk(device)) {
+        Ok(container) => container,
+        Err(error) => return errno(error),
+    };
+    unsafe { info.write(Info::of_container(&container)) };
+    for index in 0..container.volume_count() {
+        if let Ok(volume) = container.volume(index) {
+            unsafe { callback(context, &Info::of_volume(&container, index, &volume)) };
+        }
+    }
+    0
+}
+
+/// # Safety
 /// `device` must stay valid until `apfs_close`; `info` and `out` must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn apfs_open(
-    device: *mut c_void,
+    device: *mut RawDevice,
     index: c_int,
     info: *mut Info,
     out: *mut *mut Mount,

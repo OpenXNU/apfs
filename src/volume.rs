@@ -73,6 +73,7 @@ pub struct Volume<'c, D> {
     incompatible: u64,
     flags: u64,
     role: u16,
+    used_blocks: u64,
     file_count: u64,
     directory_count: u64,
     snapshot_count: u64,
@@ -106,6 +107,7 @@ impl<'c, D: Device> Volume<'c, D> {
             snapshot_physical: is_physical(u32_at(&sb, 124)?),
             root_tree: u64_at(&sb, 136)?,
             snapshot_tree: u64_at(&sb, 152)?,
+            used_blocks: u64_at(&sb, 88)?,
             file_count: u64_at(&sb, 184)?,
             directory_count: u64_at(&sb, 192)?,
             snapshot_count: u64_at(&sb, 216)?,
@@ -176,7 +178,7 @@ impl<D> Volume<'_, D> {
         if self.incompatible & !KNOWN != 0 {
             return Err(Error::Unsupported("volume features"));
         }
-        if self.flags & UNENCRYPTED == 0 {
+        if self.is_encrypted() {
             return Err(Error::Unsupported("encrypted volume"));
         }
         if self.is_sealed() && self.extent_tree == 0 {
@@ -187,6 +189,10 @@ impl<D> Volume<'_, D> {
 
     pub fn is_sealed(&self) -> bool {
         self.incompatible & SEALED != 0
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.flags & UNENCRYPTED == 0
     }
 
     pub fn is_case_insensitive(&self) -> bool {
@@ -211,6 +217,10 @@ impl<D> Volume<'_, D> {
 
     pub fn group(&self) -> &[u8; 16] {
         &self.group
+    }
+
+    pub fn used_blocks(&self) -> u64 {
+        self.used_blocks
     }
 
     pub fn file_count(&self) -> u64 {

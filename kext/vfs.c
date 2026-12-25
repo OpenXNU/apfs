@@ -33,6 +33,7 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define DOT_ENTRIES 2
 
 struct volume {
+	struct apfs_device disk;
 	struct apfs_mount *fs;
 	struct apfs_info info;
 	vnode_t device;
@@ -108,10 +109,10 @@ read_large(struct volume *volume, uint64_t offset, void *data, uint32_t len)
 	return error;
 }
 
-int
-apfs_device_read(void *device, uint64_t offset, void *data, size_t len)
+static int
+read_device(struct apfs_device *device, uint64_t offset, void *data, size_t len)
 {
-	struct volume *volume = device;
+	struct volume *volume = (struct volume *)device;
 	while (len > 0) {
 		size_t skip = offset % META_SIZE;
 		size_t step;
@@ -882,6 +883,7 @@ fs_mount(mount_t mp, vnode_t device, __unused user_addr_t data, vfs_context_t co
 		return ENOMEM;
 	}
 	bzero(volume, sizeof(*volume));
+	volume->disk.read = read_device;
 	volume->device = device;
 	volume->dev = vnode_specrdev(device);
 	int error = VNOP_IOCTL(device, DKIOCGETBLOCKSIZE, (caddr_t)&volume->device_block, 0, context);
@@ -889,9 +891,11 @@ fs_mount(mount_t mp, vnode_t device, __unused user_addr_t data, vfs_context_t co
 		error = EINVAL;
 	}
 	if (error == 0) {
-		int index = -1;
-		PE_parse_boot_argn("apfs-volume", &index, sizeof(index));
-		error = apfs_open(volume, index, &volume->info, &volume->fs);
+		int index = apfs_media_index((uint32_t)volume->dev);
+		if (index < 0) {
+			PE_parse_boot_argn("apfs-volume", &index, sizeof(index));
+		}
+		error = apfs_open(&volume->disk, index, &volume->info, &volume->fs);
 	}
 	if (error) {
 		IOFree(volume, sizeof(*volume));
@@ -1012,8 +1016,8 @@ static struct vfsops fs_ops = {
 	.vfs_init = fs_init,
 };
 
-static kern_return_t
-apfs_start(__unused kmod_info_t *info, __unused void *data)
+int
+apfs_register(void)
 {
 	const struct vnodeopv_desc *tables[] = { &vnode_table };
 	struct vfs_fsentry entry = {
@@ -1024,21 +1028,21 @@ apfs_start(__unused kmod_info_t *info, __unused void *data)
 		.vfe_flags = VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK | VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL |
 		    VFS_TBL64BITREADY | VFS_TBLNATIVEXATTR | VFS_TBLREADDIR_EXTENDED | VFS_TBLCANMOUNTROOT,
 	};
+	return registration != NULL ? 0 : vfs_fsadd(&entry, &registration);
+}
 
+static kern_return_t
+apfs_start(__unused kmod_info_t *info, __unused void *data)
+{
 	lock_group = lck_grp_alloc_init("apfs", LCK_GRP_ATTR_NULL);
 	nodes_lock = lck_mtx_alloc_init(lock_group, LCK_ATTR_NULL);
-	if (vfs_fsadd(&entry, &registration) != 0) {
-		lck_mtx_free(nodes_lock, lock_group);
-		lck_grp_free(lock_group);
-		return KERN_FAILURE;
-	}
 	return KERN_SUCCESS;
 }
 
 static kern_return_t
 apfs_stop(__unused kmod_info_t *info, __unused void *data)
 {
-	if (vfs_fsremove(registration) != 0) {
+	if (registration != NULL && vfs_fsremove(registration) != 0) {
 		return KERN_FAILURE;
 	}
 	lck_mtx_free(nodes_lock, lock_group);
