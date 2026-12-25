@@ -226,8 +226,8 @@ impl Keybag {
     pub fn set_volume_key(
         &mut self,
         volume: [u8; 16],
-        key: &Key,
-        wrapping: &Key,
+        key: &Unwrapped,
+        wrapping: &Unwrapped,
         random: Random,
     ) -> Result<()> {
         let data = wrap(&volume, VOLUME_KEY_FLAGS, key, wrapping, None, random)?;
@@ -240,13 +240,14 @@ impl Keybag {
         &mut self,
         user: [u8; 16],
         secret: &[u8],
-        key: &Key,
+        key: &Unwrapped,
         random: Random,
     ) -> Result<()> {
         let mut salt = [0; 16];
         random(&mut salt);
         let mut wrapping = Key::default();
         pbkdf2::pbkdf2_hmac::<Sha256>(secret, &salt, ROUNDS, &mut *wrapping);
+        let wrapping = Unwrapped::Long(wrapping);
         let data = wrap(&user, UNLOCK_FLAGS, key, &wrapping, Some(&salt), random)?;
         self.set(UNLOCK_RECORDS, user, data);
         Ok(())
@@ -282,16 +283,26 @@ fn append(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
 
 fn wrap(
     uuid: &[u8; 16],
-    flags: [u8; 8],
-    key: &Key,
-    wrapping: &Key,
+    mut flags: [u8; 8],
+    key: &Unwrapped,
+    wrapping: &Unwrapped,
     salt: Option<&[u8; 16]>,
     random: Random,
 ) -> Result<Vec<u8>> {
+    // Shorter keys leave the rest of the space empty.
     let mut wrapped = [0; 40];
-    KwAes256::new(&Array(**wrapping))
-        .wrap_key(&**key, &mut wrapped)
-        .map_err(|_| BAD)?;
+    let done = match (key, wrapping) {
+        (Unwrapped::Long(key), Unwrapped::Long(wrapping)) => {
+            KwAes256::new(&Array(**wrapping)).wrap_key(&**key, &mut wrapped)
+        }
+        (Unwrapped::Short(key), _) => {
+            let wrapping = wrapping.bytes().first_chunk().ok_or(BAD)?;
+            flags[0] |= SHORT_KEYS as u8;
+            KwAes128::new(&Array(*wrapping)).wrap_key(&**key, &mut wrapped)
+        }
+        (Unwrapped::Long(_), Unwrapped::Short(_)) => return Err(BAD),
+    };
+    done.map_err(|_| BAD)?;
     let mut fields = Vec::new();
     append(&mut fields, tag::VERSION, &[0]);
     append(&mut fields, tag::UUID, uuid);
@@ -421,17 +432,22 @@ impl Unwrapped {
         }
     }
 
-    pub fn long(self) -> Result<Key> {
+    /// What a volume with this key and number is encrypted with.
+    pub fn cipher(&self, id: &[u8]) -> Result<Xts> {
         match self {
-            Self::Long(key) => Ok(key),
-            Self::Short(_) => Err(Error::Unsupported("password of a converted volume")),
+            Self::Long(key) => {
+                let (data, tweak) = key.split_first_chunk().ok_or(BAD)?;
+                Ok(Xts::new(data, tweak.first_chunk().ok_or(BAD)?))
+            }
+            Self::Short(key) => {
+                let tweak = Sha256::new()
+                    .chain_update(**key)
+                    .chain_update(id)
+                    .finalize();
+                Ok(Xts::new(key, tweak.first_chunk().ok_or(BAD)?))
+            }
         }
     }
-}
-
-pub(crate) fn cipher(key: &Key) -> Result<Xts> {
-    let (data, tweak) = key.split_first_chunk().ok_or(BAD)?;
-    Ok(Xts::new(data, tweak.first_chunk().ok_or(BAD)?))
 }
 
 /// Finds the key of a volume with a user's password or the recovery key.
@@ -445,14 +461,8 @@ pub(crate) fn unlock<D: Device>(
     let wrapped = WrappedKey::parse(bag.find(VOLUME_KEY, volume).ok_or(NO_KEY)?)?;
     let users = Keybag::load(container, bag.volume_bag(volume)?, volume, VOLUME_BAG)?;
     let (_, key) = users.open(user, secret)?;
-    match wrapped.unwrap(key.bytes())?.ok_or(BAD)? {
-        Unwrapped::Long(key) => cipher(&key),
-        Unwrapped::Short(key) => {
-            let id = field(wrapped.fields, tag::UUID)?;
-            let tweak = Sha256::new().chain_update(*key).chain_update(id).finalize();
-            Ok(Xts::new(&key, tweak.first_chunk().ok_or(BAD)?))
-        }
-    }
+    let key = wrapped.unwrap(key.bytes())?.ok_or(BAD)?;
+    key.cipher(field(wrapped.fields, tag::UUID)?)
 }
 
 #[cfg(test)]

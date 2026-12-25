@@ -4,7 +4,9 @@ use alloc::vec::Vec;
 use super::space::Run;
 use super::{Filesystem, NewSecret, Owner};
 use crate::block::{put_u64, u64_at, zeroed};
-use crate::keybag::{self, CONTAINER_BAG, Key, Keybag, VOLUME_BAG};
+#[cfg(not(test))]
+use crate::keybag::Key;
+use crate::keybag::{self, CONTAINER_BAG, Keybag, Unwrapped, VOLUME_BAG};
 use crate::{DeviceMut, Error, Random, Result};
 
 const CONTAINER_FLAGS: usize = 1264;
@@ -18,6 +20,21 @@ fn check_secret(secret: &[u8]) -> Result<()> {
         return Err(Error::Unsupported("password length"));
     }
     Ok(())
+}
+
+#[cfg(not(test))]
+fn fresh_key(random: Random) -> Unwrapped {
+    let mut key = Key::default();
+    random(&mut *key);
+    Unwrapped::Long(key)
+}
+
+/// The unit tests make volumes that look like those from Core Storage.
+#[cfg(test)]
+fn fresh_key(random: Random) -> Unwrapped {
+    let mut key = zeroize::Zeroizing::new([0; 16]);
+    random(&mut *key);
+    Unwrapped::Short(key)
 }
 
 impl<D: DeviceMut> Filesystem<D> {
@@ -83,7 +100,7 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<()> {
         check_secret(new.secret)?;
         self.edit_bag(volume, now, |bag| {
-            let key = bag.open(None, known)?.1.long()?;
+            let key = bag.open(None, known)?.1;
             bag.set_user(new.user, new.secret, &key, new.random)
         })
     }
@@ -164,12 +181,7 @@ impl<D: DeviceMut> Filesystem<D> {
         uuid: [u8; 16],
         new: &NewSecret<'_>,
     ) -> Result<()> {
-        let fresh = |random: Random| {
-            let mut key = Key::default();
-            random(&mut *key);
-            key
-        };
-        let (key, wrapping) = (fresh(new.random), fresh(new.random));
+        let (key, wrapping) = (fresh_key(new.random), fresh_key(new.random));
         let mut users = Keybag::new(VOLUME_BAG, uuid);
         users.set_user(new.user, new.secret, &wrapping, new.random)?;
         let mut root = if self.container.keybag.0 == 0 {
@@ -183,7 +195,7 @@ impl<D: DeviceMut> Filesystem<D> {
         self.store_root_bag(&root)?;
         let flags = u64_at(&self.superblock, CONTAINER_FLAGS)? | SOFTWARE_ENCRYPTION;
         put_u64(&mut self.superblock, CONTAINER_FLAGS, flags)?;
-        self.container.keys.insert(oid, keybag::cipher(&key)?);
+        self.container.keys.insert(oid, key.cipher(&uuid)?);
         Ok(())
     }
 
@@ -241,5 +253,128 @@ impl<D: DeviceMut> Filesystem<D> {
             device.write_at(block * size, &zeroed((count * size) as usize)?)?;
         }
         Ok(device.flush()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+    use std::cell::RefCell;
+    use std::process::Command;
+    use std::{env, format, fs, vec};
+
+    use super::*;
+    use crate::write::{NewFile, NewVolume};
+    use crate::{Device, ReadError, WriteError};
+
+    struct Disk<'a>(&'a RefCell<Vec<u8>>);
+
+    impl Device for Disk<'_> {
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), ReadError> {
+            let data = self.0.borrow();
+            let data = data
+                .get(offset as usize..)
+                .and_then(|data| data.get(..buf.len()));
+            buf.copy_from_slice(data.ok_or(ReadError)?);
+            Ok(())
+        }
+    }
+
+    impl DeviceMut for Disk<'_> {
+        fn write_at(&self, offset: u64, data: &[u8]) -> core::result::Result<(), WriteError> {
+            let mut disk = self.0.borrow_mut();
+            let place = disk.get_mut(offset as usize..);
+            let place = place.and_then(|place| place.get_mut(..data.len()));
+            place.ok_or(WriteError)?.copy_from_slice(data);
+            Ok(())
+        }
+
+        fn flush(&self) -> core::result::Result<(), WriteError> {
+            Ok(())
+        }
+    }
+
+    /// `FSAPFSINFO` is a reader that others wrote.
+    #[test]
+    #[ignore = "needs MKAPFS and FSAPFSINFO"]
+    fn volumes_with_short_keys_work() {
+        const NOW: u64 = 1_766_000_000_000_000_000;
+        let path = env::temp_dir().join(format!("apfs-short-{}", std::process::id()));
+        fs::File::create(&path).unwrap().set_len(600 << 20).unwrap();
+        let made = Command::new(env::var("MKAPFS").unwrap())
+            .arg(&path)
+            .status();
+        assert!(made.unwrap().success());
+        let disk = RefCell::new(fs::read(&path).unwrap());
+        let random = |buf: &mut [u8]| {
+            for (index, byte) in buf.iter_mut().enumerate() {
+                *byte = (index as u8).wrapping_mul(29) ^ 0x5b;
+            }
+        };
+        let secret = |secret| NewSecret {
+            secret,
+            user: [7; 16],
+            random,
+        };
+        let new = NewVolume {
+            name: "Converted",
+            role: 0,
+            uuid: [7; 16],
+            group: [0; 16],
+            case_sensitive: false,
+            secret: Some(secret(&b"first"[..])),
+        };
+        let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+        assert_eq!(fs.create_volume(&new, NOW), Ok(1));
+        let file = NewFile {
+            mode: 0o100_644,
+            uid: 0,
+            gid: 0,
+            device: 0,
+            link: None,
+        };
+        let content = |index: usize| vec![index as u8 + 1; 3000 * index + 5];
+        for index in 0..40 {
+            let id = fs
+                .create(1, 2, &format!("file {index}"), &file, NOW)
+                .unwrap();
+            fs.write(1, id, 0, &content(index), NOW).unwrap();
+        }
+        fs.set_secret(1, b"first", &secret(b"second"), NOW).unwrap();
+        fs.close().unwrap();
+
+        let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+        assert_eq!(fs.unlock(1, None, b"first"), Err(Error::WrongSecret));
+        fs.unlock(1, None, b"second").unwrap();
+        let view = fs.volume(1).unwrap();
+        for index in 0..40 {
+            let id = view.lookup(2, &format!("file {index}")).unwrap().inode;
+            let mut data = vec![0; content(index).len()];
+            let done = view.read(&view.inode(id).unwrap(), 0, &mut data).unwrap();
+            assert_eq!((done, &data), (data.len(), &content(index)));
+        }
+
+        fs::write(&path, &*disk.borrow()).unwrap();
+        let sums = path.with_extension("sums");
+        let read = |password: &str| {
+            let _ = fs::remove_file(&sums);
+            let mut command = Command::new(env::var("FSAPFSINFO").unwrap());
+            let command = command.args(["-H", "-d", "-p", password, "-B"]);
+            command.arg(&sums).arg(&path).output().unwrap();
+            fs::read_to_string(&sums).unwrap()
+        };
+        let (good, bad) = (read("second"), read("first"));
+        for index in 0..40 {
+            fs::write(&sums, content(index)).unwrap();
+            let sum = Command::new("md5sum").arg(&sums).output().unwrap().stdout;
+            let sum = String::from_utf8(sum).unwrap();
+            let line = good
+                .lines()
+                .find(|line| line.contains(&format!("/file {index}|")));
+            assert_eq!(line.unwrap().get(..32), sum.get(..32), "file {index}");
+        }
+        assert!(!bad.contains("/file "));
+        fs::remove_file(&sums).unwrap();
+        fs::remove_file(&path).unwrap();
     }
 }

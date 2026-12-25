@@ -927,7 +927,7 @@ fn volumes_can_be_deleted() {
             uuid: [round + 1; 16],
             group: [0; 16],
             case_sensitive: round == 2,
-            secret: (round == 1).then(|| NewSecret {
+            secret: (round == 1).then_some(NewSecret {
                 secret: b"password",
                 user: [2; 16],
                 random: |buf| buf.fill(7),
