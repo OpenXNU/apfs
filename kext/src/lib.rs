@@ -697,3 +697,64 @@ pub unsafe extern "C" fn apfs_set_xattr(
     };
     status(set())
 }
+
+/// # Safety
+/// `callback` must accept `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_snapshots(
+    fs: &Fs,
+    target: &Target,
+    callback: EntryCallback,
+    context: *mut c_void,
+) -> c_int {
+    let list = || -> Result<(), c_int> {
+        let volume = fs.volume(target.index as usize).map_err(errno)?;
+        for (index, snapshot) in volume.snapshots().map_err(errno)?.enumerate() {
+            let snapshot = snapshot.map_err(errno)?;
+            let (name, next) = (snapshot.name.as_bytes(), index as u64 + 1);
+            let kind = apfs::FileKind::Regular as u8;
+            let id = snapshot.transaction;
+            if !unsafe { callback(context, name.as_ptr(), name.len(), id, kind, next) } {
+                break;
+            }
+        }
+        Ok(())
+    };
+    status(list())
+}
+
+/// # Safety
+/// `name` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_create_snapshot(
+    fs: &mut Fs,
+    target: &Target,
+    name: *const c_char,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let mut create = || {
+        let name = unsafe { text(name, len) }?;
+        fs.create_snapshot(target.change()?, name, now)
+            .map_err(errno)
+    };
+    status(create().map(|_| ()))
+}
+
+/// # Safety
+/// `name` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_delete_snapshot(
+    fs: &mut Fs,
+    target: &Target,
+    name: *const c_char,
+    len: usize,
+    now: u64,
+) -> c_int {
+    let mut delete = || {
+        let name = unsafe { text(name, len) }?;
+        fs.delete_snapshot(target.change()?, name, now)
+            .map_err(errno)
+    };
+    status(delete())
+}

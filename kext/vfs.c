@@ -28,6 +28,11 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 
 #define ROOT_ID 2
 #define PARENT_OF_ROOT 1
+#define SNAPSHOTS_ID 6
+#define SNAPSHOT_ID (1ull << 63)
+#define ROLE_DATA 0x40
+#define ROLE_VM 0x08
+#define FIRMLINK_FLAG 0x00800000
 #define META_SIZE 4096
 #define CHUNK_SIZE (64 * 1024)
 #define HASH_SIZE 1024
@@ -38,6 +43,8 @@ void memset_pattern16(void *data, const void *pattern, size_t len);
 #define LIST_SIZE (32 * 1024)
 
 struct volume {
+	struct volume *next;
+	mount_t mount;
 	struct apfs_device disk;
 	struct apfs_container own;
 	struct apfs_container *container;
@@ -52,6 +59,7 @@ struct volume {
 struct node {
 	struct node *next;
 	struct volume *volume;
+	struct volume *linked;
 	vnode_t vp;
 	uint32_t vid;
 	bool busy;
@@ -64,10 +72,12 @@ struct node {
 };
 
 static struct node *nodes[HASH_SIZE];
+static struct volume *volumes;
 static lck_grp_t *lock_group;
 static lck_mtx_t *nodes_lock;
 static vfstable_t registration;
 static int (**vnode_ops)(void *);
+static int (**snapshot_ops)(void *);
 
 void *
 apfs_alloc(size_t size)
@@ -144,7 +154,7 @@ read_large(struct volume *volume, uint64_t offset, void *data, uint32_t len)
 static int
 read_device(struct apfs_device *device, uint64_t offset, void *data, size_t len)
 {
-	struct volume *volume = (struct volume *)device;
+	struct volume *volume = (struct volume *)((char *)device - offsetof(struct volume, disk));
 	while (len > 0) {
 		size_t skip = offset % META_SIZE;
 		size_t step;
@@ -256,10 +266,18 @@ node_type(const struct node *node)
 static int
 make_vnode(struct node *node, mount_t mp, vnode_t parent, struct componentname *name)
 {
-	enter(node->volume);
-	int error = leave(node->volume, refresh(node));
-	if (error) {
-		return error;
+	uint64_t id = node->attributes.id;
+	bool special = id == SNAPSHOTS_ID || (id & SNAPSHOT_ID);
+	if (special) {
+		node->attributes.mode = id == SNAPSHOTS_ID ? S_IFDIR | 0555 : S_IFREG;
+		node->attributes.parent = id == SNAPSHOTS_ID ? ROOT_ID : SNAPSHOTS_ID;
+		node->attributes.links = 1;
+	} else {
+		enter(node->volume);
+		int error = leave(node->volume, refresh(node));
+		if (error) {
+			return error;
+		}
 	}
 	enum vtype type = node_type(node);
 	if (type == VNON) {
@@ -271,13 +289,13 @@ make_vnode(struct node *node, mount_t mp, vnode_t parent, struct componentname *
 		.vnfs_str = "apfs",
 		.vnfs_dvp = parent,
 		.vnfs_fsnode = node,
-		.vnfs_vops = vnode_ops,
+		.vnfs_vops = special ? snapshot_ops : vnode_ops,
 		.vnfs_markroot = node->attributes.id == ROOT_ID,
 		.vnfs_filesize = type == VREG ? (off_t)node->attributes.size : 0,
 		.vnfs_cnp = name,
 		.vnfs_flags = VNFS_ADDFSREF,
 	};
-	if (name == NULL || !(name->cn_flags & MAKEENTRY)) {
+	if (name == NULL || !(name->cn_flags & MAKEENTRY) || (node->attributes.flags & FIRMLINK_FLAG)) {
 		param.vnfs_flags |= VNFS_NOCACHE;
 	}
 	return vnode_create(VNCREATE_FLAVOR, VCREATESIZE, &param, &node->vp);
@@ -312,7 +330,7 @@ again:
 		if (fresh != NULL) {
 			free_node(fresh);
 		}
-		if (name != NULL && (name->cn_flags & MAKEENTRY)) {
+		if (name != NULL && (name->cn_flags & MAKEENTRY) && !(node->attributes.flags & FIRMLINK_FLAG)) {
 			cache_enter(parent, vp, name);
 		}
 		*out = vp;
@@ -354,6 +372,165 @@ again:
 	*out = fresh->vp;
 	lck_mtx_unlock(nodes_lock);
 	return 0;
+}
+
+struct transfer {
+	char *data;
+	size_t size;
+	int error;
+	bool compressed;
+	bool show;
+};
+
+static bool
+hidden(const struct transfer *transfer, const char *name, size_t len)
+{
+	static const char *const names[] = { "com.apple.fs.symlink", "com.apple.decmpfs", "com.apple.ResourceFork" };
+	size_t count = transfer->compressed && !transfer->show ? 3 : 1;
+	for (size_t i = 0; i < count; i++) {
+		if (strlen(names[i]) == len && memcmp(names[i], name, len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* Adds to a buffer that is copied out after the container is unlocked. */
+static bool
+collect(struct transfer *transfer, const char *data, size_t len, size_t more)
+{
+	size_t size = transfer->size + len + more;
+	char *grown = size > MAX_XATTR ? NULL : IOMalloc(size);
+	if (grown == NULL) {
+		transfer->error = ENOMEM;
+		return false;
+	}
+	if (transfer->data != NULL) {
+		memcpy(grown, transfer->data, transfer->size);
+		IOFree(transfer->data, transfer->size);
+	}
+	memcpy(grown + transfer->size, data, len);
+	bzero(grown + transfer->size + len, more);
+	transfer->data = grown;
+	transfer->size = size;
+	return true;
+}
+
+static bool
+emit_data(void *context, const char *data, size_t len)
+{
+	return len == 0 || collect(context, data, len, 0);
+}
+
+static bool
+emit_name(void *context, const char *name, size_t len)
+{
+	return hidden(context, name, len) || collect(context, name, len, 1);
+}
+
+static int
+read_xattr(struct node *node, const char *name, struct transfer *transfer)
+{
+	struct apfs_fs *fs = enter(node->volume);
+	int error = leave(node->volume, apfs_xattr(fs, &node->volume->target, node->attributes.id, name, strlen(name),
+	    emit_data, transfer));
+	return error == ENOENT ? ENOATTR : error;
+}
+
+/* The mounted data volume of the same group. The nodes lock is held. */
+static struct volume *
+data_volume(struct volume *volume)
+{
+	static const uint8_t none[16];
+	struct volume *found = volumes;
+	if (memcmp(volume->info.group, none, sizeof(none)) == 0) {
+		return NULL;
+	}
+	while (found != NULL && (found->container != volume->container || found->info.role != ROLE_DATA ||
+	    found->target.snapshot != 0 || memcmp(found->info.group, volume->info.group, sizeof(none)) != 0)) {
+		found = found->next;
+	}
+	return found;
+}
+
+/* A firmlink is a directory that stands for one on the data volume, named by an attribute. */
+static int
+follow_firmlink(vnode_t *vpp)
+{
+	struct node *node = vnode_fsnode(*vpp);
+	struct transfer path = { 0 };
+	vnode_t root, target;
+
+	if (!(node->attributes.flags & FIRMLINK_FLAG) || !vnode_isdir(*vpp)) {
+		return 0;
+	}
+	if (vnode_getfirmlink(*vpp, &target) == 0) {
+		vnode_put(*vpp);
+		*vpp = target;
+		return 0;
+	}
+	lck_mtx_lock(nodes_lock);
+	struct volume *data = data_volume(node->volume);
+	mount_t mp = data != NULL ? data->mount : NULL;
+	int error = mp != NULL ? vfs_busy(mp, LK_NOWAIT) : ENOENT;
+	lck_mtx_unlock(nodes_lock);
+	if (error) {
+		return 0;
+	}
+	error = read_xattr(node, "com.apple.fs.firmlink", &path);
+	if (error == 0) {
+		error = path.error != 0 ? path.error : collect(&path, "", 0, 1) ? 0 : ENOMEM;
+	}
+	if (error == 0) {
+		error = get_vnode(data, mp, ROOT_ID, NULLVP, NULL, &root);
+	}
+	if (error == 0) {
+		error = vnode_lookupat(path.data, 0, &target, vfs_context_kernel(), root);
+		vnode_put(root);
+	}
+	if (path.data != NULL) {
+		IOFree(path.data, path.size);
+	}
+	if (error == 0 && (!vnode_isdir(target) || vnode_mount(target) != mp)) {
+		vnode_put(target);
+		error = ENOENT;
+	}
+	if (error == 0) {
+		lck_mtx_lock(nodes_lock);
+		node->linked = data;
+		lck_mtx_unlock(nodes_lock);
+		error = vnode_setasfirmlink(*vpp, target);
+		vnode_put(*vpp);
+		*vpp = target;
+	}
+	vfs_unbusy(mp);
+	return error;
+}
+
+/* Firmlinks hold both of their directories, so they are undone before either volume goes. */
+static void
+drop_firmlinks(struct volume *volume)
+{
+	lck_mtx_lock(nodes_lock);
+again:
+	for (int i = 0; i < HASH_SIZE; i++) {
+		for (struct node *node = nodes[i]; node != NULL; node = node->next) {
+			if (node->linked == NULL || node->busy || (node->linked != volume && node->volume != volume)) {
+				continue;
+			}
+			vnode_t vp = node->vp;
+			uint32_t vid = node->vid;
+			node->linked = NULL;
+			lck_mtx_unlock(nodes_lock);
+			if (vnode_getwithvid(vp, vid) == 0) {
+				vnode_setasfirmlink(vp, NULLVP);
+				vnode_put(vp);
+			}
+			lck_mtx_lock(nodes_lock);
+			goto again;
+		}
+	}
+	lck_mtx_unlock(nodes_lock);
 }
 
 static int
@@ -399,7 +576,13 @@ op_lookup(struct vnop_lookup_args *ap)
 	if (error) {
 		return error;
 	}
-	return get_vnode(dir->volume, vnode_mount(ap->a_dvp), id, ap->a_dvp, name, ap->a_vpp);
+	error = get_vnode(dir->volume, vnode_mount(ap->a_dvp), id, ap->a_dvp, name, ap->a_vpp);
+	if (error == 0 && (((struct node *)vnode_fsnode(*ap->a_vpp))->attributes.flags & FIRMLINK_FLAG)) {
+		/* Where it leads changes when the data volume is mounted. */
+		name->cn_flags &= ~MAKEENTRY;
+		error = follow_firmlink(ap->a_vpp);
+	}
+	return error;
 }
 
 static int
@@ -1098,6 +1281,10 @@ op_fsync(struct vnop_fsync_args *ap)
 	if (vnode_isreg(ap->a_vp)) {
 		push_pages(ap->a_vp, 0, node->attributes.size);
 	}
+	/* The commit thread is soon enough for a vnode that only leaves memory. */
+	if (ap->a_waitfor != MNT_WAIT || vnode_isrecycled(ap->a_vp)) {
+		return 0;
+	}
 	return commit(node->volume, false);
 }
 
@@ -1183,114 +1370,74 @@ emit_entry(void *context, const char *name, size_t len, uint64_t id, uint8_t kin
 	return true;
 }
 
+/* Filled first and copied later, because copying may need a page from this container. */
+static int
+start_listing(struct listing *listing, struct vnop_readdir_args *ap, uint64_t id, uint64_t parent)
+{
+	*listing = (struct listing){
+		.position = (uint64_t)uio_offset(ap->a_uio),
+		.extended = (ap->a_flags & VNODE_READDIR_EXTENDED) != 0,
+	};
+	if (uio_offset(ap->a_uio) < 0 || uio_resid(ap->a_uio) <= 0) {
+		return EINVAL;
+	}
+	listing->size = (size_t)MIN(uio_resid(ap->a_uio), LIST_SIZE);
+	listing->data = IOMalloc(listing->size);
+	if (listing->data == NULL) {
+		return ENOMEM;
+	}
+	bool more = true;
+	if (listing->position == 0) {
+		more = emit_entry(listing, ".", 1, id, DT_DIR, 1 - DOT_ENTRIES);
+	}
+	if (more && listing->position == 1) {
+		emit_entry(listing, "..", 2, parent, DT_DIR, 0);
+	}
+	return 0;
+}
+
+static int
+finish_listing(struct listing *listing, struct vnop_readdir_args *ap, int error)
+{
+	if (error == 0 && listing->full && listing->count == 0) {
+		error = EINVAL;
+	}
+	if (error == 0 && listing->used > 0) {
+		error = uiomove(listing->data, (int)listing->used, ap->a_uio);
+	}
+	if (listing->data != NULL) {
+		IOFree(listing->data, listing->size);
+	}
+	if (error) {
+		return error;
+	}
+	uio_setoffset(ap->a_uio, (off_t)listing->position);
+	if (ap->a_eofflag != NULL) {
+		*ap->a_eofflag = !listing->full;
+	}
+	if (ap->a_numdirent != NULL) {
+		*ap->a_numdirent = listing->count;
+	}
+	return 0;
+}
+
 static int
 op_readdir(struct vnop_readdir_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
 	struct apfs_attributes *dir = &node->attributes;
+	struct listing listing;
 
 	if (!vnode_isdir(ap->a_vp)) {
 		return ENOTDIR;
 	}
-	if (uio_offset(ap->a_uio) < 0 || uio_resid(ap->a_uio) <= 0) {
-		return EINVAL;
-	}
-	struct listing listing = {
-		.size = (size_t)MIN(uio_resid(ap->a_uio), LIST_SIZE),
-		.position = (uint64_t)uio_offset(ap->a_uio),
-		.extended = (ap->a_flags & VNODE_READDIR_EXTENDED) != 0,
-	};
-	/* Filled first and copied later, because copying may need a page from this container. */
-	listing.data = IOMalloc(listing.size);
-	if (listing.data == NULL) {
-		return ENOMEM;
-	}
-	uint64_t parent = dir->parent == PARENT_OF_ROOT ? ROOT_ID : dir->parent;
-	bool more = true;
-	if (listing.position == 0) {
-		more = emit_entry(&listing, ".", 1, dir->id, DT_DIR, 1 - DOT_ENTRIES);
-	}
-	if (more && listing.position == 1) {
-		more = emit_entry(&listing, "..", 2, parent, DT_DIR, 0);
-	}
-	int error = 0;
-	if (more) {
+	int error = start_listing(&listing, ap, dir->id, dir->parent == PARENT_OF_ROOT ? ROOT_ID : dir->parent);
+	if (error == 0 && !listing.full) {
 		struct apfs_fs *fs = enter(node->volume);
 		error = leave(node->volume, apfs_read_dir(fs, &node->volume->target, dir->id,
 		    listing.position - DOT_ENTRIES, emit_entry, &listing));
 	}
-	if (error == 0 && listing.full && listing.count == 0) {
-		error = EINVAL;
-	}
-	if (error == 0 && listing.used > 0) {
-		error = uiomove(listing.data, (int)listing.used, ap->a_uio);
-	}
-	IOFree(listing.data, listing.size);
-	if (error) {
-		return error;
-	}
-	uio_setoffset(ap->a_uio, (off_t)listing.position);
-	if (ap->a_eofflag != NULL) {
-		*ap->a_eofflag = !listing.full;
-	}
-	if (ap->a_numdirent != NULL) {
-		*ap->a_numdirent = listing.count;
-	}
-	return 0;
-}
-
-struct transfer {
-	char *data;
-	size_t size;
-	int error;
-	bool compressed;
-	bool show;
-};
-
-static bool
-hidden(const struct transfer *transfer, const char *name, size_t len)
-{
-	static const char *const names[] = { "com.apple.fs.symlink", "com.apple.decmpfs", "com.apple.ResourceFork" };
-	size_t count = transfer->compressed && !transfer->show ? 3 : 1;
-	for (size_t i = 0; i < count; i++) {
-		if (strlen(names[i]) == len && memcmp(names[i], name, len) == 0) {
-			return true;
-		}
-	}
-	return false;
-}
-
-/* Adds to a buffer that is copied out after the container is unlocked. */
-static bool
-collect(struct transfer *transfer, const char *data, size_t len, size_t more)
-{
-	size_t size = transfer->size + len + more;
-	char *grown = size > MAX_XATTR ? NULL : IOMalloc(size);
-	if (grown == NULL) {
-		transfer->error = ENOMEM;
-		return false;
-	}
-	if (transfer->data != NULL) {
-		memcpy(grown, transfer->data, transfer->size);
-		IOFree(transfer->data, transfer->size);
-	}
-	memcpy(grown + transfer->size, data, len);
-	bzero(grown + transfer->size + len, more);
-	transfer->data = grown;
-	transfer->size = size;
-	return true;
-}
-
-static bool
-emit_data(void *context, const char *data, size_t len)
-{
-	return len == 0 || collect(context, data, len, 0);
-}
-
-static bool
-emit_name(void *context, const char *name, size_t len)
-{
-	return hidden(context, name, len) || collect(context, name, len, 1);
+	return finish_listing(&listing, ap, error);
 }
 
 static int
@@ -1330,15 +1477,6 @@ op_readlink(struct vnop_readlink_args *ap)
 	int error = leave(node->volume,
 	    apfs_read_link(fs, &node->volume->target, node->attributes.id, emit_data, &transfer));
 	return send(&transfer, ap->a_uio, NULL, false, error);
-}
-
-static int
-read_xattr(struct node *node, const char *name, struct transfer *transfer)
-{
-	struct apfs_fs *fs = enter(node->volume);
-	int error = leave(node->volume, apfs_xattr(fs, &node->volume->target, node->attributes.id, name, strlen(name),
-	    emit_data, transfer));
-	return error == ENOENT ? ENOATTR : error;
 }
 
 static int
@@ -1496,6 +1634,7 @@ op_ioctl(struct vnop_ioctl_args *ap)
 	case F_BARRIERFSYNC:
 		return commit(node->volume, false);
 	default:
+		printf("apfs: unsupported ioctl 0x%lx\n", (unsigned long)ap->a_command);
 		return ENOTTY;
 	}
 }
@@ -1513,6 +1652,141 @@ op_reclaim(struct vnop_reclaim_args *ap)
 	vnode_clearfsnode(ap->a_vp);
 	free_node(node);
 	return 0;
+}
+
+struct search {
+	const char *name;
+	size_t len;
+	uint64_t id;
+};
+
+static bool
+match_snapshot(void *context, const char *name, size_t len, uint64_t id, __unused uint8_t kind, __unused uint64_t next)
+{
+	struct search *search = context;
+	if (len != search->len || memcmp(name, search->name, len) != 0) {
+		return true;
+	}
+	search->id = id;
+	return false;
+}
+
+static int
+find_snapshot(struct volume *volume, const char *name, size_t len, uint64_t *id)
+{
+	struct search search = { name, len, 0 };
+	struct apfs_fs *fs = enter(volume);
+	int error = leave(volume, apfs_snapshots(fs, &volume->target, match_snapshot, &search));
+	*id = search.id;
+	return error == 0 && search.id == 0 ? ENOENT : error;
+}
+
+static int
+op_snapshot_lookup(struct vnop_lookup_args *ap)
+{
+	struct volume *volume = ((struct node *)vnode_fsnode(ap->a_dvp))->volume;
+	struct componentname *name = ap->a_cnp;
+	uint64_t id;
+
+	*ap->a_vpp = NULLVP;
+	name->cn_flags &= ~MAKEENTRY;
+	if (name->cn_flags & ISDOTDOT) {
+		return get_vnode(volume, vnode_mount(ap->a_dvp), ROOT_ID, NULLVP, NULL, ap->a_vpp);
+	}
+	if (name->cn_namelen == 1 && name->cn_nameptr[0] == '.') {
+		*ap->a_vpp = ap->a_dvp;
+		return vnode_get(ap->a_dvp);
+	}
+	int error = find_snapshot(volume, name->cn_nameptr, (size_t)name->cn_namelen, &id);
+	if (error == ENOENT && (name->cn_flags & ISLASTCN) && name->cn_nameiop == CREATE) {
+		return EJUSTRETURN;
+	}
+	return error ? error : get_vnode(volume, vnode_mount(ap->a_dvp), SNAPSHOT_ID | id, ap->a_dvp, name, ap->a_vpp);
+}
+
+static int fs_sync(mount_t mp, int wait, vfs_context_t context);
+
+static int
+op_snapshot_create(struct vnop_create_args *ap)
+{
+	struct volume *volume = ((struct node *)vnode_fsnode(ap->a_dvp))->volume;
+	struct componentname *name = ap->a_cnp;
+	uint64_t id;
+
+	if (!volume->writable) {
+		return EROFS;
+	}
+	int error = fs_sync(vnode_mount(ap->a_dvp), MNT_WAIT, ap->a_context);
+	if (error) {
+		return error;
+	}
+	struct apfs_fs *fs = enter(volume);
+	error = leave(volume, apfs_create_snapshot(fs, &volume->target, name->cn_nameptr, (size_t)name->cn_namelen,
+	    apfs_now()));
+	if (error == 0) {
+		error = find_snapshot(volume, name->cn_nameptr, (size_t)name->cn_namelen, &id);
+	}
+	if (error == 0) {
+		VATTR_SET_SUPPORTED(ap->a_vap, va_mode);
+		VATTR_SET_SUPPORTED(ap->a_vap, va_type);
+		error = get_vnode(volume, vnode_mount(ap->a_dvp), SNAPSHOT_ID | id, ap->a_dvp, name, ap->a_vpp);
+	}
+	return error;
+}
+
+static int
+op_snapshot_remove(struct vnop_remove_args *ap)
+{
+	struct node *node = vnode_fsnode(ap->a_vp);
+	struct volume *volume = node->volume;
+	bool mounted = false;
+
+	if (!volume->writable) {
+		return EROFS;
+	}
+	lck_mtx_lock(nodes_lock);
+	for (struct volume *other = volumes; other != NULL; other = other->next) {
+		mounted |= other->container == volume->container && other->target.index == volume->target.index &&
+		    (SNAPSHOT_ID | other->target.snapshot) == node->attributes.id;
+	}
+	lck_mtx_unlock(nodes_lock);
+	if (mounted) {
+		return EBUSY;
+	}
+	struct apfs_fs *fs = enter(volume);
+	int error = leave(volume, apfs_delete_snapshot(fs, &volume->target, ap->a_cnp->cn_nameptr,
+	    (size_t)ap->a_cnp->cn_namelen, apfs_now()));
+	if (error == 0) {
+		vnode_recycle(ap->a_vp);
+	}
+	return error;
+}
+
+struct skipping {
+	struct listing listing;
+	uint64_t skip;
+};
+
+static bool
+emit_snapshot(void *context, const char *name, size_t len, uint64_t id, uint8_t kind, uint64_t next)
+{
+	struct skipping *skipping = context;
+	return next <= skipping->skip || emit_entry(&skipping->listing, name, len, id, kind, next);
+}
+
+static int
+op_snapshot_readdir(struct vnop_readdir_args *ap)
+{
+	struct volume *volume = ((struct node *)vnode_fsnode(ap->a_vp))->volume;
+	struct skipping skipping;
+
+	int error = start_listing(&skipping.listing, ap, SNAPSHOTS_ID, ROOT_ID);
+	if (error == 0 && !skipping.listing.full) {
+		skipping.skip = skipping.listing.position - DOT_ENTRIES;
+		struct apfs_fs *fs = enter(volume);
+		error = leave(volume, apfs_snapshots(fs, &volume->target, emit_snapshot, &skipping));
+	}
+	return finish_listing(&skipping.listing, ap, error);
 }
 
 #define OP(name, function) { &name, (int (*)(void *))function }
@@ -1553,6 +1827,23 @@ static const struct vnodeopv_entry_desc vnode_entries[] = {
 };
 
 static const struct vnodeopv_desc vnode_table = { &vnode_ops, vnode_entries };
+
+static const struct vnodeopv_entry_desc snapshot_entries[] = {
+	{ &vnop_default_desc, (int (*)(void *))(void (*)(void))vn_default_error },
+	OP(vnop_lookup_desc, op_snapshot_lookup),
+	OP(vnop_create_desc, op_snapshot_create),
+	OP(vnop_remove_desc, op_snapshot_remove),
+	OP(vnop_readdir_desc, op_snapshot_readdir),
+	OP(vnop_open_desc, op_success),
+	OP(vnop_close_desc, op_success),
+	OP(vnop_getattr_desc, op_getattr),
+	OP(vnop_inactive_desc, op_success),
+	OP(vnop_reclaim_desc, op_reclaim),
+	OP(vnop_pathconf_desc, op_pathconf),
+	{ NULL, NULL },
+};
+
+static const struct vnodeopv_desc snapshot_table = { &snapshot_ops, snapshot_entries };
 
 /* A device that has no volume of its own is only read. */
 static int
@@ -1609,6 +1900,131 @@ start_writing(struct volume *volume)
 	return error;
 }
 
+static void
+publish_volume(struct volume *volume, mount_t mp, int32_t fsid)
+{
+	struct vfsstatfs *stat = vfs_statfs(mp);
+	stat->f_fsid.val[0] = fsid;
+	stat->f_fsid.val[1] = vfs_typenum(mp);
+	stat->f_bsize = volume->info.block_size;
+	stat->f_iosize = CHUNK_SIZE;
+	stat->f_blocks = volume->info.blocks;
+	stat->f_bfree = volume->info.free;
+	stat->f_bavail = volume->info.free;
+	stat->f_files = volume->info.files + volume->info.directories;
+	volume->fsid = (uint32_t)fsid;
+	volume->mount = mp;
+	vfs_setfsprivate(mp, volume);
+	vfs_setflags(mp, MNT_LOCAL | MNT_JOURNALED);
+	lck_mtx_lock(nodes_lock);
+	volume->next = volumes;
+	volumes = volume;
+	lck_mtx_unlock(nodes_lock);
+	printf("apfs: mounted volume %u \"%s\" %s\n", volume->info.index, volume->info.name,
+	    volume->target.snapshot != 0 ? "at a snapshot" : volume->writable ? "for writing" : "read-only");
+}
+
+static void
+withdraw_volume(struct volume *volume)
+{
+	lck_mtx_lock(nodes_lock);
+	struct volume **link = &volumes;
+	while (*link != NULL && *link != volume) {
+		link = &(*link)->next;
+	}
+	if (*link == volume) {
+		*link = volume->next;
+	}
+	lck_mtx_unlock(nodes_lock);
+}
+
+/* Another view of the container that `from` is in. */
+static int
+mount_related(mount_t mp, struct volume *from, struct apfs_target target, int32_t fsid, bool writable)
+{
+	if (from->container == &from->own) {
+		return ENOTSUP;
+	}
+	struct volume *volume = IOMalloc(sizeof(*volume));
+	if (volume == NULL) {
+		return ENOMEM;
+	}
+	bzero(volume, sizeof(*volume));
+	volume->container = from->container;
+	volume->target = target;
+	apfs_media_hold(volume->container);
+	int error = update_info(volume);
+	if (error == 0 && !volume->info.supported) {
+		error = ENOTSUP;
+	}
+	if (error == 0 && (!writable || start_writing(volume) != 0)) {
+		vfs_setflags(mp, MNT_RDONLY);
+	}
+	if (error) {
+		close_volume(volume);
+		return error;
+	}
+	publish_volume(volume, mp, fsid);
+	return 0;
+}
+
+static int
+mount_snapshot(mount_t mp, const struct fs_snapshot_mount_args *args)
+{
+	struct volume *from = vfs_fsprivate(args->sm_mp);
+	struct componentname *name = args->sm_cnp;
+	struct apfs_target target = { .index = from->target.index };
+
+	int error = find_snapshot(from, name->cn_nameptr, (size_t)name->cn_namelen, &target.snapshot);
+	if (error) {
+		return error;
+	}
+	vfs_getnewfsid(mp);
+	struct vfsstatfs *stat = vfs_statfs(mp);
+	error = mount_related(mp, from, target, stat->f_fsid.val[0], false);
+	if (error == 0) {
+		snprintf(stat->f_mntfromname, sizeof(stat->f_mntfromname), "%.*s@%s", name->cn_namelen,
+		    name->cn_nameptr, vfs_statfs(args->sm_mp)->f_mntfromname);
+	}
+	return error;
+}
+
+static int
+mount_role(mount_t mp, const fs_role_mount_args_t *args)
+{
+	struct volume *from = vfs_fsprivate(args->root_mp);
+	uint16_t role = args->mount_role == VFS_DATA_ROLE ? ROLE_DATA : args->mount_role == VFS_VM_ROLE ? ROLE_VM : 0;
+	struct apfs_target target = { 0 };
+	char name[32];
+	uint32_t dev;
+
+	if (role == 0 || from->container == &from->own) {
+		return ENOTSUP;
+	}
+	int error = apfs_media_find(from->container, role, &target.index, &dev, name, sizeof(name));
+	if (error == 0) {
+		error = mount_related(mp, from, target, (int32_t)dev, !vfs_isrdonly(mp));
+	}
+	if (error == 0) {
+		struct vfsstatfs *stat = vfs_statfs(mp);
+		snprintf(stat->f_mntfromname, sizeof(stat->f_mntfromname), "/dev/%s", name);
+	}
+	return error;
+}
+
+static int
+fs_ioctl(mount_t mp, u_long command, caddr_t data, __unused int flags, __unused vfs_context_t context)
+{
+	switch (command) {
+	case VFSIOC_MOUNT_SNAPSHOT:
+		return mount_snapshot(mp, (const struct fs_snapshot_mount_args *)data);
+	case VFSIOC_MOUNT_BYROLE:
+		return mount_role(mp, (const fs_role_mount_args_t *)data);
+	default:
+		return ENOTSUP;
+	}
+}
+
 static int
 fs_mount(mount_t mp, vnode_t device, __unused user_addr_t data, vfs_context_t context)
 {
@@ -1651,20 +2067,7 @@ fs_mount(mount_t mp, vnode_t device, __unused user_addr_t data, vfs_context_t co
 		return error;
 	}
 
-	struct vfsstatfs *stat = vfs_statfs(mp);
-	stat->f_fsid.val[0] = (int32_t)dev;
-	stat->f_fsid.val[1] = vfs_typenum(mp);
-	stat->f_bsize = volume->info.block_size;
-	stat->f_iosize = CHUNK_SIZE;
-	stat->f_blocks = volume->info.blocks;
-	stat->f_bfree = volume->info.free;
-	stat->f_bavail = volume->info.free;
-	stat->f_files = volume->info.files + volume->info.directories;
-	volume->fsid = (uint32_t)stat->f_fsid.val[0];
-	vfs_setfsprivate(mp, volume);
-	vfs_setflags(mp, MNT_LOCAL | MNT_JOURNALED);
-	printf("apfs: mounted volume %u \"%s\" %s\n", volume->info.index, volume->info.name,
-	    volume->writable ? "for writing" : "read-only");
+	publish_volume(volume, mp, (int32_t)dev);
 	return 0;
 }
 
@@ -1678,17 +2081,25 @@ static int
 fs_unmount(mount_t mp, int flags, __unused vfs_context_t context)
 {
 	struct volume *volume = vfs_fsprivate(mp);
+	withdraw_volume(volume);
+	drop_firmlinks(volume);
 	int error = vflush(mp, NULLVP, (flags & MNT_FORCE) ? FORCECLOSE : 0);
 	if (error) {
-		return error;
+		goto busy;
 	}
 	error = commit(volume, true);
 	if (error && !(flags & MNT_FORCE)) {
-		return error;
+		goto busy;
 	}
 	vfs_setfsprivate(mp, NULL);
 	close_volume(volume);
 	return 0;
+busy:
+	lck_mtx_lock(nodes_lock);
+	volume->next = volumes;
+	volumes = volume;
+	lck_mtx_unlock(nodes_lock);
+	return error;
 }
 
 static int
@@ -1701,6 +2112,12 @@ static int
 fs_root(mount_t mp, vnode_t *out, vfs_context_t context)
 {
 	return fs_vget(mp, ROOT_ID, out, context);
+}
+
+static int
+fs_vget_snapdir(mount_t mp, vnode_t *out, vfs_context_t context)
+{
+	return fs_vget(mp, SNAPSHOTS_ID, out, context);
 }
 
 static int
@@ -1734,8 +2151,8 @@ fs_getattr(mount_t mp, struct vfs_attr *fa, __unused vfs_context_t context)
 		bzero(&fa->f_capabilities, sizeof(fa->f_capabilities));
 		fa->f_capabilities.capabilities[VOL_CAPABILITIES_FORMAT] = format;
 		fa->f_capabilities.valid[VOL_CAPABILITIES_FORMAT] = format | VOL_CAP_FMT_CASE_SENSITIVE;
-		fa->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR;
-		fa->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR;
+		fa->f_capabilities.capabilities[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT;
+		fa->f_capabilities.valid[VOL_CAPABILITIES_INTERFACES] = VOL_CAP_INT_EXTENDED_ATTR | VOL_CAP_INT_SNAPSHOT;
 		VFSATTR_SET_SUPPORTED(fa, f_capabilities);
 	}
 	if (VFSATTR_IS_ACTIVE(fa, f_vol_name)) {
@@ -1785,15 +2202,17 @@ static struct vfsops fs_ops = {
 	.vfs_sync = fs_sync,
 	.vfs_vget = fs_vget,
 	.vfs_init = fs_init,
+	.vfs_ioctl = fs_ioctl,
+	.vfs_vget_snapdir = fs_vget_snapdir,
 };
 
 int
 apfs_register(void)
 {
-	const struct vnodeopv_desc *tables[] = { &vnode_table };
+	const struct vnodeopv_desc *tables[] = { &vnode_table, &snapshot_table };
 	struct vfs_fsentry entry = {
 		.vfe_vfsops = &fs_ops,
-		.vfe_vopcnt = 1,
+		.vfe_vopcnt = 2,
 		.vfe_opvdescs = (struct vnodeopv_desc **)tables,
 		.vfe_fsname = "apfs",
 		.vfe_flags = VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK | VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL |

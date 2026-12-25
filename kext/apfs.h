@@ -141,6 +141,12 @@ int apfs_set_attributes(struct apfs_fs *fs, const struct apfs_target *target, ui
 int apfs_set_xattr(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const char *name,
     size_t name_len, const void *data, size_t len, uint64_t now);
 
+int apfs_snapshots(const struct apfs_fs *fs, const struct apfs_target *target, apfs_entry_fn *callback, void *context);
+int apfs_create_snapshot(struct apfs_fs *fs, const struct apfs_target *target, const char *name, size_t len,
+    uint64_t now);
+int apfs_delete_snapshot(struct apfs_fs *fs, const struct apfs_target *target, const char *name, size_t len,
+    uint64_t now);
+
 void *apfs_alloc(size_t size);
 void apfs_free(void *data, size_t size);
 void apfs_panic(void) __attribute__((noreturn));
@@ -150,7 +156,11 @@ uint64_t apfs_now(void);
 
 /* The container that a volume's device belongs to, kept until it is released. */
 struct apfs_container *apfs_media_retain(uint32_t dev, uint32_t *index);
+void apfs_media_hold(struct apfs_container *container);
 void apfs_media_release(struct apfs_container *container);
+/* The device number and name of the volume with a role. */
+int apfs_media_find(struct apfs_container *container, uint16_t role, uint32_t *index, uint32_t *dev, char *name,
+    size_t size);
 
 #ifdef __cplusplus
 }

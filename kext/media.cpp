@@ -109,6 +109,7 @@ public:
 	bool publish(uint32_t index);
 	int create(const struct create_request *request, uint32_t *index);
 	int role(uint32_t index, uint16_t *role);
+	int find(uint16_t role, uint32_t *index, uint32_t *dev, char *name, size_t size);
 	OSDictionary *copy_space();
 };
 
@@ -598,6 +599,27 @@ AppleAPFSContainer::role(uint32_t index, uint16_t *role)
 }
 
 int
+AppleAPFSContainer::find(uint16_t role, uint32_t *index, uint32_t *dev, char *name, size_t size)
+{
+	int error = ENOENT;
+	IOLockLock(lock);
+	for (unsigned i = 0; error != 0 && i < volumes->getCount(); i++) {
+		AppleAPFSVolume *volume = (AppleAPFSVolume *)volumes->getObject(i);
+		OSNumber *major = OSDynamicCast(OSNumber, volume->getProperty(kIOBSDMajorKey));
+		OSNumber *minor = OSDynamicCast(OSNumber, volume->getProperty(kIOBSDMinorKey));
+		OSString *device = OSDynamicCast(OSString, volume->getProperty(kIOBSDNameKey));
+		if (volume->info.role == role && major != NULL && minor != NULL && device != NULL) {
+			*index = volume->info.index;
+			*dev = (uint32_t)makedev(major->unsigned32BitValue(), minor->unsigned32BitValue());
+			strlcpy(name, device->getCStringNoCopy(), size);
+			error = 0;
+		}
+	}
+	IOLockUnlock(lock);
+	return error;
+}
+
+int
 AppleAPFSContainer::create(const struct create_request *request, uint32_t *index)
 {
 	static const uint8_t none[16] = {};
@@ -789,6 +811,18 @@ apfs_media_retain(uint32_t dev, uint32_t *index)
 	}
 	OSSafeReleaseNULL(services);
 	return found;
+}
+
+extern "C" void
+apfs_media_hold(struct apfs_container *shared)
+{
+	((AppleAPFSContainer *)shared->owner)->retain();
+}
+
+extern "C" int
+apfs_media_find(struct apfs_container *shared, uint16_t role, uint32_t *index, uint32_t *dev, char *name, size_t size)
+{
+	return ((AppleAPFSContainer *)shared->owner)->find(role, index, dev, name, size);
 }
 
 extern "C" void

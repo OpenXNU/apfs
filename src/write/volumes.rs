@@ -8,6 +8,9 @@ use crate::{DeviceMut, Error, ROOT_INODE, Result};
 
 const PRIVATE_DIR: u64 = 3;
 const FIRST_FREE_ID: u64 = 16;
+/// Where the system volume of a group starts numbering its files.
+const SYSTEM_IDS: u64 = 0x0800_0000_0000_0000;
+const ROLE_SYSTEM: u16 = 1;
 const TREE: u32 = ObjectType::TreeRoot as u32;
 const HARDLINK_MAP: u64 = 0x2;
 const VOLUME_GROUP: u64 = 0x10;
@@ -51,7 +54,9 @@ impl<D: DeviceMut> Filesystem<D> {
         put_u32(&mut data, 116, TREE)?;
         put_u32(&mut data, 120, PHYSICAL | TREE)?;
         put_u32(&mut data, 124, PHYSICAL | TREE)?;
-        put_u64(&mut data, 176, FIRST_FREE_ID)?;
+        let system = grouped && new.role == ROLE_SYSTEM;
+        let first = FIRST_FREE_ID + if system { SYSTEM_IDS } else { 0 };
+        put_u64(&mut data, 176, first)?;
         put(&mut data, 240, new.uuid)?;
         put_u64(&mut data, 264, 1)?;
         data.get_mut(272..272 + WRITER.len())
