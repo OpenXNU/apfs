@@ -213,6 +213,7 @@ pub struct Attributes {
     uid: u32,
     gid: u32,
     device: u32,
+    protection: u32,
     mode: u16,
     compressed: bool,
 }
@@ -544,6 +545,7 @@ pub unsafe extern "C" fn apfs_inode_open(
             accessed: inode.accessed,
             links: inode.links,
             flags: inode.flags,
+            protection: inode.protection,
             uid: inode.uid,
             gid: inode.gid,
             device: inode.device,
@@ -693,6 +695,7 @@ pub struct Changes {
     gid: u32,
     flags: u32,
     device: u32,
+    protection: u32,
     mode: u16,
     set: u16,
 }
@@ -704,6 +707,7 @@ const SET_UID: u16 = 0x08;
 const SET_GID: u16 = 0x10;
 const SET_FLAGS: u16 = 0x20;
 const SET_MODE: u16 = 0x40;
+const SET_PROTECTION: u16 = 0x80;
 
 /// A name in a directory.
 #[repr(C)]
@@ -891,6 +895,7 @@ pub extern "C" fn apfs_set_attributes(
         uid: has(SET_UID).then_some(changes.uid),
         gid: has(SET_GID).then_some(changes.gid),
         flags: has(SET_FLAGS).then_some(changes.flags),
+        protection: has(SET_PROTECTION).then_some(changes.protection),
         created: has(SET_CREATED).then_some(changes.created),
         modified: has(SET_MODIFIED).then_some(changes.modified),
         accessed: has(SET_ACCESSED).then_some(changes.accessed),

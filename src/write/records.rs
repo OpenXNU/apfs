@@ -180,6 +180,7 @@ impl InodeRecord {
     const INTERNAL: usize = 48;
     pub const LINKS: usize = 56;
     pub const GENERATION: usize = 64;
+    pub const PROTECTION: usize = 60;
     pub const FLAGS: usize = 68;
     pub const UID: usize = 72;
     pub const GID: usize = 76;

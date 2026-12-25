@@ -650,6 +650,7 @@ op_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(va, va_uid, from->uid);
 	VATTR_RETURN(va, va_gid, from->gid);
 	VATTR_RETURN(va, va_flags, from->flags);
+	VATTR_RETURN(va, va_dataprotect_class, from->protection);
 	VATTR_RETURN(va, va_rdev, (dev_t)from->device);
 	VATTR_RETURN(va, va_nlink, directory ? from->links + 2 : from->links);
 	VATTR_RETURN(va, va_data_size, from->size);
@@ -1065,6 +1066,7 @@ set_attributes(vnode_t vp, struct vnode_attr *va)
 	CHANGE(va_uid, APFS_SET_UID, uid, va->va_uid)
 	CHANGE(va_gid, APFS_SET_GID, gid, va->va_gid)
 	CHANGE(va_flags, APFS_SET_FLAGS, flags, va->va_flags)
+	CHANGE(va_dataprotect_class, APFS_SET_PROTECTION, protection, va->va_dataprotect_class)
 	CHANGE(va_create_time, APFS_SET_CREATED, created, from_time(&va->va_create_time))
 	CHANGE(va_modify_time, APFS_SET_MODIFIED, modified, from_time(&va->va_modify_time))
 	CHANGE(va_access_time, APFS_SET_ACCESSED, accessed, from_time(&va->va_access_time))

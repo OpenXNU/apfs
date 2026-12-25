@@ -49,6 +49,7 @@ pub struct Attributes {
     pub uid: Option<u32>,
     pub gid: Option<u32>,
     pub flags: Option<u32>,
+    pub protection: Option<u32>,
     pub created: Option<u64>,
     pub modified: Option<u64>,
     pub accessed: Option<u64>,
@@ -523,6 +524,7 @@ impl<D: DeviceMut> Filesystem<D> {
                 (InodeRecord::UID, new.uid),
                 (InodeRecord::GID, new.gid),
                 (InodeRecord::FLAGS, new.flags),
+                (InodeRecord::PROTECTION, new.protection),
             ] {
                 if let Some(value) = value {
                     inode.set32(at, value)?;

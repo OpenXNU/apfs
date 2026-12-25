@@ -63,6 +63,7 @@ struct apfs_attributes {
 	uint32_t uid;
 	uint32_t gid;
 	uint32_t device;
+	uint32_t protection;
 	uint16_t mode;
 	bool compressed;
 };
@@ -75,6 +76,7 @@ enum {
 	APFS_SET_GID = 0x10,
 	APFS_SET_FLAGS = 0x20,
 	APFS_SET_MODE = 0x40,
+	APFS_SET_PROTECTION = 0x80,
 };
 
 struct apfs_changes {
@@ -85,6 +87,7 @@ struct apfs_changes {
 	uint32_t gid;
 	uint32_t flags;
 	uint32_t device;
+	uint32_t protection;
 	uint16_t mode;
 	uint16_t set;
 };
