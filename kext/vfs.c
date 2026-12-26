@@ -99,6 +99,7 @@ struct node {
 	bool wanted;
 	bool orphan;
 	bool gone;
+	bool compress_later;    /* flagged as compressed, but the header is still missing */
 	lck_rw_t *lock;
 	uint64_t next_read;
 	struct apfs_inode *inode;
@@ -1004,15 +1005,29 @@ content_changed(vnode_t vp, uint64_t old, bool compressed)
 	}
 }
 
+/* The volume is locked. */
+static int
+store_attributes(struct node *node, const struct apfs_changes *changes)
+{
+	struct volume *volume = node->volume;
+	int error = apfs_set_attributes(volume->container->fs, &volume->target, node->attributes.id, changes, apfs_now());
+	if (error == 0) {
+		error = refresh(node);
+	}
+	if (error == 0 && (changes->set & APFS_SET_FLAGS)) {
+		node->compress_later = (changes->flags & ~node->attributes.flags & UF_COMPRESSED) != 0;
+	}
+	return error;
+}
+
 static int
 change_attributes(vnode_t vp, const struct apfs_changes *changes)
 {
 	struct node *node = vnode_fsnode(vp);
 	uint64_t size = node->attributes.size;
 	bool compressed = node->attributes.compressed;
-	struct apfs_fs *fs = enter(node->volume);
-	int error = apfs_set_attributes(fs, &node->volume->target, node->attributes.id, changes, apfs_now());
-	error = leave(node->volume, error ? error : refresh(node));
+	enter(node->volume);
+	int error = leave(node->volume, store_attributes(node, changes));
 	content_changed(vp, size, compressed);
 	return error;
 }
@@ -1945,7 +1960,17 @@ change_xattr(vnode_t vp, const char *name, const void *data, size_t len, uint64_
 	int error = part ?
 	    apfs_write_xattr(fs, target, node->attributes.id, name, strlen(name), offset, data, len, apfs_now()) :
 	    apfs_set_xattr(fs, target, node->attributes.id, name, strlen(name), data, len, apfs_now());
-	error = leave(node->volume, error ? error : refresh(node));
+	if (error == 0) {
+		error = refresh(node);
+	}
+	if (error == 0 && node->compress_later && data != NULL && strcmp(name, "com.apple.decmpfs") == 0) {
+		struct apfs_changes changes = {
+			.flags = node->attributes.flags | UF_COMPRESSED,
+			.set = APFS_SET_FLAGS,
+		};
+		error = store_attributes(node, &changes);
+	}
+	leave(node->volume, 0);
 	content_changed(vp, size, compressed);
 	return error;
 }
@@ -2116,15 +2141,12 @@ swap_flags(struct node *node, struct fsioc_cas_bsdflags *swap)
 	if (!node->volume->writable) {
 		return EROFS;
 	}
-	struct apfs_fs *fs = enter(node->volume);
+	enter(node->volume);
 	struct apfs_changes changes = { .flags = swap->new_flags, .set = APFS_SET_FLAGS };
 	int error = 0;
 	swap->actual_flags = node->attributes.flags;
 	if (swap->actual_flags == swap->expected_flags) {
-		error = apfs_set_attributes(fs, &node->volume->target, node->attributes.id, &changes, apfs_now());
-		if (error == 0) {
-			error = refresh(node);
-		}
+		error = store_attributes(node, &changes);
 	}
 	return leave(node->volume, error);
 }
