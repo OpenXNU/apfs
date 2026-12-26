@@ -24,6 +24,7 @@
 #include <sys/vnode_if.h>
 #include <sys/xattr.h>
 #include <miscfs/fifofs/fifo.h>
+#include <miscfs/specfs/specdev.h>
 #include <IOKit/IOLib.h>
 #include <libkern/OSAtomic.h>
 
@@ -112,6 +113,7 @@ static vfstable_t registration;
 static int (**vnode_ops)(void *);
 static int (**snapshot_ops)(void *);
 static int (**fifo_ops)(void *);
+static int (**device_ops)(void *);
 
 void *
 apfs_alloc(size_t size)
@@ -312,6 +314,10 @@ node_type(const struct node *node)
 		return VFIFO;
 	case S_IFSOCK:
 		return VSOCK;
+	case S_IFBLK:
+		return VBLK;
+	case S_IFCHR:
+		return VCHR;
 	default:
 		return VNON;
 	}
@@ -337,13 +343,15 @@ make_vnode(struct node *node, mount_t mp, vnode_t parent, struct componentname *
 	if (type == VNON) {
 		return ENOTSUP;
 	}
+	bool device = type == VBLK || type == VCHR;
 	struct vnode_fsparam param = {
 		.vnfs_mp = mp,
 		.vnfs_vtype = type,
 		.vnfs_str = "apfs",
 		.vnfs_dvp = parent,
 		.vnfs_fsnode = node,
-		.vnfs_vops = special ? snapshot_ops : type == VFIFO ? fifo_ops : vnode_ops,
+		.vnfs_vops = special ? snapshot_ops : type == VFIFO ? fifo_ops : device ? device_ops : vnode_ops,
+		.vnfs_rdev = device ? (dev_t)node->attributes.device : 0,
 		.vnfs_markroot = node->attributes.id == ROOT_ID,
 		.vnfs_filesize = type == VREG ? (off_t)node->attributes.size : 0,
 		.vnfs_cnp = name,
@@ -619,6 +627,9 @@ op_lookup(struct vnop_lookup_args *ap)
 	int error = leave_shared(dir->volume, apfs_lookup(fs, &dir->volume->target, dir->attributes.id, name->cn_nameptr,
 	    (size_t)name->cn_namelen, &id));
 	if (error == ENOENT) {
+		if (name->cn_namelen > NAME_MAX) {
+			return ENAMETOOLONG;
+		}
 		if (last && (name->cn_nameiop == CREATE || name->cn_nameiop == RENAME)) {
 			return EJUSTRETURN;
 		}
@@ -1152,6 +1163,7 @@ create_node(vnode_t dvp, vnode_t *out, struct componentname *name, struct vnode_
 		.mode = type | (VATTR_IS_ACTIVE(va, va_mode) ? va->va_mode & ALLPERMS : 0),
 		.uid = VATTR_IS_ACTIVE(va, va_uid) ? va->va_uid : 0,
 		.gid = VATTR_IS_ACTIVE(va, va_gid) ? va->va_gid : dir->attributes.gid,
+		.device = VATTR_IS_ACTIVE(va, va_rdev) ? (uint32_t)va->va_rdev : 0,
 	};
 	struct apfs_fs *fs = enter(volume);
 	int error = apfs_create(fs, &volume->target, &place, &file, link, link != NULL ? strlen(link) : 0, apfs_now(), &id);
@@ -1211,6 +1223,12 @@ op_mknod(struct vnop_mknod_args *ap)
 		break;
 	case VSOCK:
 		type = S_IFSOCK;
+		break;
+	case VBLK:
+		type = S_IFBLK;
+		break;
+	case VCHR:
+		type = S_IFCHR;
 		break;
 	default:
 		return ENOTSUP;
@@ -2133,6 +2151,38 @@ read_ahead(struct node *node, const struct radvisory *range)
 }
 
 static int
+punch_hole(vnode_t vp, const fpunchhole_t *hole)
+{
+	struct node *node = vnode_fsnode(vp);
+	struct volume *volume = node->volume;
+	uint32_t block = volume->info.block_size;
+
+	if (!volume->writable) {
+		return EROFS;
+	}
+	if (!vnode_isreg(vp) || hole->fp_offset < 0 || hole->fp_length <= 0 || hole->fp_offset % block != 0 ||
+	    hole->fp_length % block != 0 || hole->fp_offset > INT64_MAX - hole->fp_length) {
+		return EINVAL;
+	}
+	uint64_t start = (uint64_t)hole->fp_offset, end = start + (uint64_t)hole->fp_length;
+	lck_rw_lock_exclusive(node->lock);
+	uint64_t last = MIN(end, node->attributes.size);
+	int error = 0;
+	if (start < last) {
+		push_pages(vp, start, last);
+		struct apfs_fs *fs = enter(volume);
+		error = apfs_punch_hole(fs, &volume->target, node->attributes.id, start, end, apfs_now());
+		if (error == 0) {
+			error = refresh(node);
+		}
+		leave(volume, 0);
+		drop_pages(vp, start, last);
+	}
+	lck_rw_unlock_exclusive(node->lock);
+	return error;
+}
+
+static int
 op_ioctl(struct vnop_ioctl_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
@@ -2149,6 +2199,8 @@ op_ioctl(struct vnop_ioctl_args *ap)
 		return node->volume->writable ? ENOTSUP : 0;
 	case F_RDADVISE:
 		return read_ahead(node, (const struct radvisory *)ap->a_data);
+	case F_PUNCHHOLE:
+		return punch_hole(ap->a_vp, (const fpunchhole_t *)ap->a_data);
 	case FSIOC_GET_GRAFT_INFO:
 		bzero(ap->a_data, offsetof(fsioc_get_graft_info_t, ggi_buffer));
 		return 0;
@@ -2409,7 +2461,34 @@ static const struct vnodeopv_entry_desc fifo_entries[] = {
 	{ NULL, NULL },
 };
 
+static const struct vnodeopv_entry_desc device_entries[] = {
+	{ &vnop_default_desc, (int (*)(void *))(void (*)(void))vn_default_error },
+	OP(vnop_open_desc, spec_open),
+	OP(vnop_close_desc, spec_close),
+	OP(vnop_read_desc, spec_read),
+	OP(vnop_write_desc, spec_write),
+	OP(vnop_ioctl_desc, spec_ioctl),
+	OP(vnop_select_desc, spec_select),
+	OP(vnop_strategy_desc, spec_strategy),
+	OP(vnop_getattr_desc, op_getattr),
+	OP(vnop_setattr_desc, op_setattr),
+	OP(vnop_remove_desc, op_remove),
+	OP(vnop_link_desc, op_link),
+	OP(vnop_rename_desc, op_rename),
+	OP(vnop_renamex_desc, op_renamex),
+	OP(vnop_fsync_desc, op_fsync),
+	OP(vnop_inactive_desc, op_inactive),
+	OP(vnop_reclaim_desc, op_reclaim),
+	OP(vnop_pathconf_desc, op_pathconf),
+	OP(vnop_getxattr_desc, op_getxattr),
+	OP(vnop_listxattr_desc, op_listxattr),
+	OP(vnop_setxattr_desc, op_setxattr),
+	OP(vnop_removexattr_desc, op_removexattr),
+	{ NULL, NULL },
+};
+
 static const struct vnodeopv_desc fifo_table = { &fifo_ops, fifo_entries };
+static const struct vnodeopv_desc device_table = { &device_ops, device_entries };
 static const struct vnodeopv_desc snapshot_table = { &snapshot_ops, snapshot_entries };
 
 /* A device that has no volume of its own is only read. */
@@ -2548,7 +2627,7 @@ publish_volume(struct volume *volume, mount_t mp, int32_t fsid)
 	stat->f_blocks = volume->info.blocks;
 	stat->f_bfree = volume->info.free;
 	stat->f_bavail = volume->info.free;
-	stat->f_files = volume->info.files + volume->info.directories;
+	stat->f_files = volume->info.files + volume->info.directories + volume->info.free;
 	volume->fsid = (uint32_t)fsid;
 	volume->mount = mp;
 	vfs_setfsprivate(mp, volume);
@@ -2843,7 +2922,7 @@ fs_getattr(mount_t mp, struct vfs_attr *fa, __unused vfs_context_t context)
 	VFSATTR_RETURN(fa, f_bfree, info->free);
 	VFSATTR_RETURN(fa, f_bavail, info->free);
 	VFSATTR_RETURN(fa, f_bused, info->used);
-	VFSATTR_RETURN(fa, f_files, info->files + info->directories);
+	VFSATTR_RETURN(fa, f_files, info->files + info->directories + info->free);
 	VFSATTR_RETURN(fa, f_ffree, info->free);
 	VFSATTR_RETURN(fa, f_fssubtype, info->case_insensitive ? 0 : 1);
 	if (VFSATTR_IS_ACTIVE(fa, f_capabilities)) {
@@ -2953,10 +3032,10 @@ static struct vfsops fs_ops = {
 int
 apfs_register(void)
 {
-	const struct vnodeopv_desc *tables[] = { &vnode_table, &snapshot_table, &fifo_table };
+	const struct vnodeopv_desc *tables[] = { &vnode_table, &snapshot_table, &fifo_table, &device_table };
 	struct vfs_fsentry entry = {
 		.vfe_vfsops = &fs_ops,
-		.vfe_vopcnt = 3,
+		.vfe_vopcnt = 4,
 		.vfe_opvdescs = (struct vnodeopv_desc **)tables,
 		.vfe_fsname = "apfs",
 		.vfe_flags = VFS_TBLTHREADSAFE | VFS_TBLFSNODELOCK | VFS_TBLNOTYPENUM | VFS_TBLLOCALVOL |

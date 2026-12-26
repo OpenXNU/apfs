@@ -377,7 +377,20 @@ impl Run {
                     .unwrap()
                     .resize(size as usize, 0);
             }
-            (68..74, Some((_, id))) if is_file(&id, &self.model) => {
+            (68..71, Some((_, id))) if is_file(&id, &self.model) => {
+                let from = self.random.below(self.most_bytes);
+                let to = from + self.random.below(self.most_bytes);
+                fs.punch_hole(volume, id, from, to, NOW).unwrap();
+                let data = self.model.files.get_mut(&id).unwrap();
+                let blocks = data.len().next_multiple_of(4096);
+                let to = (to as usize).min(blocks) / 4096 * 4096;
+                let from = (from as usize).next_multiple_of(4096);
+                let end = to.min(data.len());
+                if from < end {
+                    data[from..end].fill(0);
+                }
+            }
+            (71..74, Some((_, id))) if is_file(&id, &self.model) => {
                 fs.link(volume, id, parent, &name, NOW).unwrap();
                 self.model.names.insert((parent, name), id);
             }

@@ -165,6 +165,8 @@ int apfs_link(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id,
 int apfs_write(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t offset, const void *data,
     size_t len, uint64_t now);
 int apfs_resize(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t size, uint64_t now);
+int apfs_punch_hole(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t from, uint64_t to,
+    uint64_t now);
 int apfs_set_attributes(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id,
     const struct apfs_changes *changes, uint64_t now);
 int apfs_set_xattr(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const char *name,

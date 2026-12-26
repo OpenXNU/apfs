@@ -326,6 +326,46 @@ impl<D: DeviceMut> Filesystem<D> {
         }
     }
 
+    pub(super) fn punch_stream(
+        &mut self,
+        volume: usize,
+        stream: &mut Stream,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        let block = u64::from(self.container.block_size);
+        let to = to.min(stream.allocated);
+        let to = to - to % block;
+        let from = from.checked_next_multiple_of(block);
+        let Some(from) = from.filter(|from| *from < to) else {
+            return Ok(());
+        };
+        self.punch(volume, stream, from, to)?;
+        stream.sparse += to - from;
+
+        let mut hole = (from, to);
+        if let Some(last) = from.checked_sub(1) {
+            let before = self.extents(volume, stream.id, last, from)?;
+            if let Some(before) = before.first().filter(|before| before.block == 0) {
+                hole.0 = before.start;
+            }
+        }
+        let after = self.extents(volume, stream.id, to, to.saturating_add(1))?;
+        if let Some(after) = after.first().filter(|after| after.block == 0) {
+            let key = numbered_key(stream.id, RecordKey::EXTENT, after.start);
+            self.edit_records(volume, &key, Edit::Remove)?;
+            hole.1 = after.start + after.len;
+        }
+        let hole = Extent {
+            start: hole.0,
+            len: hole.1 - hole.0,
+            flags: 0,
+            block: 0,
+            crypto: 0,
+        };
+        self.put_extent(volume, stream.id, &hole)
+    }
+
     fn add_hole(&mut self, volume: usize, stream: &mut Stream, to: u64) -> Result<()> {
         if to <= stream.allocated {
             return Ok(());

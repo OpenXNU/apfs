@@ -897,6 +897,19 @@ pub extern "C" fn apfs_resize(fs: &mut Fs, target: &Target, id: u64, size: u64, 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn apfs_punch_hole(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    from: u64,
+    to: u64,
+    now: u64,
+) -> c_int {
+    let punch = |volume| fs.punch_hole(volume, id, from, to, now).map_err(errno);
+    status(target.change().and_then(punch))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn apfs_set_attributes(
     fs: &mut Fs,
     target: &Target,

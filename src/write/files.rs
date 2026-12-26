@@ -697,6 +697,25 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    /// Frees the whole blocks between two offsets of a file. They read as zeros from then on.
+    pub fn punch_hole(
+        &mut self,
+        volume: usize,
+        id: u64,
+        from: u64,
+        to: u64,
+        now: u64,
+    ) -> Result<()> {
+        self.begin(volume, now, 0)?;
+        let mut inode = self.check_file(volume, id)?;
+        self.run(|fs| {
+            fs.decompress(volume, &mut inode)?;
+            let mut stream = fs.file_stream(volume, &inode)?;
+            fs.punch_stream(volume, &mut stream, from, to)?;
+            fs.put_changed_file(volume, &mut inode, &stream)
+        })
+    }
+
     pub fn set_xattr(
         &mut self,
         volume: usize,
