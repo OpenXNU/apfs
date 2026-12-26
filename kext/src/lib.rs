@@ -101,7 +101,16 @@ impl DeviceMut for Disk {
     }
 }
 
+// SAFETY: the functions of the device may be called by several threads at once.
+unsafe impl Sync for Disk {}
+
 pub type Fs = Filesystem<Disk>;
+
+const _: () = {
+    const fn shared<T: Sync>() {}
+    shared::<Fs>();
+    shared::<Inode>();
+};
 
 /// A volume, or one of its snapshots when `snapshot` is not zero.
 #[repr(C)]

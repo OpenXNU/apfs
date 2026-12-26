@@ -523,7 +523,7 @@ impl Space {
 
     fn write_chunks<D: DeviceMut>(
         &mut self,
-        container: &Container<Overlay<D>>,
+        container: &mut Container<Overlay<D>>,
         xid: u64,
     ) -> Result<()> {
         for group in 0..self.infos.len() {
@@ -592,7 +592,7 @@ impl Space {
 
     fn write_pool<D: DeviceMut>(
         &mut self,
-        container: &Container<Overlay<D>>,
+        container: &mut Container<Overlay<D>>,
         xid: u64,
     ) -> Result<()> {
         let raw = &mut self.raw;
@@ -726,7 +726,7 @@ impl Space {
     /// Writes the space manager and the rest of the checkpoint, except the superblock.
     pub fn commit<D: DeviceMut>(
         &mut self,
-        container: &Container<Overlay<D>>,
+        container: &mut Container<Overlay<D>>,
         nx: &mut [u8],
         xid: u64,
     ) -> Result<()> {
@@ -789,7 +789,7 @@ impl Space {
 }
 
 fn write_objects<D: DeviceMut>(
-    container: &Container<Overlay<D>>,
+    container: &mut Container<Overlay<D>>,
     nx: &mut [u8],
     xid: u64,
     objects: Vec<Object>,

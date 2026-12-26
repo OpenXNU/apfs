@@ -41,6 +41,7 @@ errno_t VNOP_CLOSE(vnode_t vp, int flags, vfs_context_t context);
 #define FIRMLINK_FLAG 0x00800000
 #define META_SIZE 4096
 #define CHUNK_SIZE (64 * 1024)
+#define READ_AHEAD (512 * 1024)
 #define MAX_AHEAD (1024 * 1024)
 #define HASH_SIZE 1024
 #define DOT_ENTRIES 2
@@ -98,6 +99,7 @@ struct node {
 	bool orphan;
 	bool gone;
 	lck_rw_t *lock;
+	uint64_t next_read;
 	struct apfs_inode *inode;
 	struct apfs_attributes attributes;
 };
@@ -154,14 +156,28 @@ apfs_now(void)
 static struct apfs_fs *
 enter(struct volume *volume)
 {
-	lck_mtx_lock(volume->container->lock);
+	lck_rw_lock_exclusive(volume->container->lock);
 	return volume->container->fs;
 }
 
 static int
 leave(struct volume *volume, int error)
 {
-	lck_mtx_unlock(volume->container->lock);
+	lck_rw_unlock_exclusive(volume->container->lock);
+	return error;
+}
+
+static const struct apfs_fs *
+enter_shared(struct volume *volume)
+{
+	lck_rw_lock_shared(volume->container->lock);
+	return volume->container->fs;
+}
+
+static int
+leave_shared(struct volume *volume, int error)
+{
+	lck_rw_unlock_shared(volume->container->lock);
 	return error;
 }
 
@@ -311,8 +327,8 @@ make_vnode(struct node *node, mount_t mp, vnode_t parent, struct componentname *
 		node->attributes.parent = id == SNAPSHOTS_ID ? ROOT_ID : SNAPSHOTS_ID;
 		node->attributes.links = 1;
 	} else {
-		enter(node->volume);
-		int error = leave(node->volume, refresh(node));
+		enter_shared(node->volume);
+		int error = leave_shared(node->volume, refresh(node));
 		if (error) {
 			return error;
 		}
@@ -469,8 +485,8 @@ emit_name(void *context, const char *name, size_t len)
 static int
 read_xattr(struct node *node, const char *name, struct transfer *transfer)
 {
-	struct apfs_fs *fs = enter(node->volume);
-	int error = leave(node->volume, apfs_xattr(fs, &node->volume->target, node->attributes.id, name, strlen(name),
+	const struct apfs_fs *fs = enter_shared(node->volume);
+	int error = leave_shared(node->volume, apfs_xattr(fs, &node->volume->target, node->attributes.id, name, strlen(name),
 	    emit_data, transfer));
 	return error == ENOENT ? ENOATTR : error;
 }
@@ -599,8 +615,8 @@ op_lookup(struct vnop_lookup_args *ap)
 		return cached;
 	}
 	uint64_t id;
-	struct apfs_fs *fs = enter(dir->volume);
-	int error = leave(dir->volume, apfs_lookup(fs, &dir->volume->target, dir->attributes.id, name->cn_nameptr,
+	const struct apfs_fs *fs = enter_shared(dir->volume);
+	int error = leave_shared(dir->volume, apfs_lookup(fs, &dir->volume->target, dir->attributes.id, name->cn_nameptr,
 	    (size_t)name->cn_namelen, &id));
 	if (error == ENOENT) {
 		if (last && (name->cn_nameiop == CREATE || name->cn_nameiop == RENAME)) {
@@ -687,14 +703,14 @@ op_getattr(struct vnop_getattr_args *ap)
 static int
 read_pages(struct node *node, uint64_t offset, char *pages, size_t len)
 {
-	size_t size = MIN(len, CHUNK_SIZE);
+	size_t size = MIN(len, READ_AHEAD);
 	void *bounce = IOMalloc(size);
 	int error = bounce == NULL ? ENOMEM : 0;
 	while (error == 0 && len > 0) {
 		size_t step = MIN(len, size);
 		size_t done = 0;
-		struct apfs_fs *fs = enter(node->volume);
-		error = leave(node->volume, apfs_read(fs, &node->volume->target, node->inode, offset, bounce, step, &done));
+		const struct apfs_fs *fs = enter_shared(node->volume);
+		error = leave_shared(node->volume, apfs_read(fs, &node->volume->target, node->inode, offset, bounce, step, &done));
 		if (error == 0) {
 			memcpy(pages, bounce, done);
 			bzero(pages + done, step - done);
@@ -722,14 +738,14 @@ fill_cache(vnode_t vp, uint64_t offset, uint32_t len)
 	}
 	int error = ubc_upl_map(upl, &pages) == KERN_SUCCESS ? 0 : EIO;
 	bool mapped = error == 0;
-	uint32_t missing = 0;
+	bool missing[READ_AHEAD / PAGE_SIZE];
 	for (uint32_t i = 0; i < len / PAGE_SIZE; i++) {
-		missing |= upl_valid_page(info, (int)i) ? 0 : 1u << i;
+		missing[i] = !upl_valid_page(info, (int)i);
 	}
 	for (uint32_t i = 0, count; error == 0 && i < len / PAGE_SIZE; i += count) {
 		count = 1;
-		if (missing & (1u << i)) {
-			while (i + count < len / PAGE_SIZE && (missing & (1u << (i + count)))) {
+		if (missing[i]) {
+			while (i + count < len / PAGE_SIZE && missing[i + count]) {
 				count++;
 			}
 			error = read_pages(vnode_fsnode(vp), offset + i * PAGE_SIZE, (char *)pages + i * PAGE_SIZE,
@@ -740,7 +756,7 @@ fill_cache(vnode_t vp, uint64_t offset, uint32_t len)
 		ubc_upl_unmap(upl);
 	}
 	for (uint32_t i = 0; i < len / PAGE_SIZE; i++) {
-		if (missing & (1u << i) && error == 0) {
+		if (missing[i] && error == 0) {
 			ubc_upl_commit_range(upl, i * PAGE_SIZE, PAGE_SIZE, UPL_COMMIT_FREE_ON_EMPTY |
 			    UPL_COMMIT_CLEAR_DIRTY | UPL_COMMIT_INACTIVATE | UPL_COMMIT_WRITTEN_BY_KERNEL);
 		} else {
@@ -758,8 +774,10 @@ read_file(vnode_t vp, uio_t uio)
 	bool filled = false;
 	while (uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < size) {
 		uint64_t offset = (uint64_t)uio_offset(uio);
-		uint64_t start = offset - offset % CHUNK_SIZE;
-		uint64_t end = MIN(start + CHUNK_SIZE, size);
+		bool sequential = offset != 0 && offset == node->next_read;
+		uint64_t window = sequential || uio_resid(uio) >= READ_AHEAD ? READ_AHEAD : CHUNK_SIZE;
+		uint64_t start = offset - offset % window;
+		uint64_t end = MIN(start + window, size);
 		int want = (int)MIN((uint64_t)uio_resid(uio), end - offset);
 		int left = want;
 		int error = cluster_copy_ubc_data(vp, uio, &left, 0);
@@ -768,6 +786,7 @@ read_file(vnode_t vp, uio_t uio)
 		}
 		if (left != want) {
 			filled = false;
+			node->next_read = (uint64_t)uio_offset(uio);
 			continue;
 		}
 		if (!filled) {
@@ -783,8 +802,8 @@ read_file(vnode_t vp, uio_t uio)
 			return ENOMEM;
 		}
 		size_t done = 0;
-		struct apfs_fs *fs = enter(node->volume);
-		error = leave(node->volume,
+		const struct apfs_fs *fs = enter_shared(node->volume);
+		error = leave_shared(node->volume,
 		    apfs_read(fs, &node->volume->target, node->inode, offset, bounce, (size_t)want, &done));
 		if (error == 0) {
 			error = done == 0 ? EIO : uiomove(bounce, (int)done, uio);
@@ -871,7 +890,7 @@ op_pageout(struct vnop_pageout_args *ap)
 		error = EROFS;
 	} else if (ap->a_flags & (UPL_IOSYNC | UPL_MSYNC)) {
 		enter(volume);
-	} else if (!lck_mtx_try_lock(volume->container->lock)) {
+	} else if (!lck_rw_try_lock_exclusive(volume->container->lock)) {
 		/* The holder may be waiting for the memory that this would free. */
 		error = EAGAIN;
 	}
@@ -1342,8 +1361,8 @@ clone_contents(struct clone_job *job)
 		while (more && error == 0) {
 			batch->count = 0;
 			batch->full = false;
-			struct apfs_fs *fs = enter(volume);
-			error = leave(volume, apfs_read_dir(fs, &volume->target, dir->source, position, batch_entry, batch));
+			const struct apfs_fs *fs = enter_shared(volume);
+			error = leave_shared(volume, apfs_read_dir(fs, &volume->target, dir->source, position, batch_entry, batch));
 			for (uint32_t i = 0; error == 0 && i < batch->count; i++) {
 				error = proc_issignal(vfs_context_pid(job->args->a_context), STOPPING_SIGNALS) ? EINTR :
 				    clone_entry(job, dir->target, &batch->entries[i]);
@@ -1379,12 +1398,12 @@ clone_directory(struct vnop_clonefile_args *ap, uint64_t *id)
 		if (above == node->attributes.id) {
 			return EINVAL;
 		}
-		struct apfs_fs *fs = enter(volume);
+		const struct apfs_fs *fs = enter_shared(volume);
 		int error = apfs_inode_open(fs, &volume->target, above, &attributes, &inode);
 		if (error == 0) {
 			apfs_inode_close(inode);
 		}
-		leave(volume, error);
+		leave_shared(volume, error);
 		if (error) {
 			return error;
 		}
@@ -1819,8 +1838,8 @@ op_readdir(struct vnop_readdir_args *ap)
 	}
 	int error = start_listing(&listing, ap, dir->id, dir->parent == PARENT_OF_ROOT ? ROOT_ID : dir->parent);
 	if (error == 0 && !listing.full) {
-		struct apfs_fs *fs = enter(node->volume);
-		error = leave(node->volume, apfs_read_dir(fs, &node->volume->target, dir->id,
+		const struct apfs_fs *fs = enter_shared(node->volume);
+		error = leave_shared(node->volume, apfs_read_dir(fs, &node->volume->target, dir->id,
 		    listing.position - DOT_ENTRIES, emit_entry, &listing));
 	}
 	return finish_listing(&listing, ap, error);
@@ -1859,8 +1878,8 @@ op_readlink(struct vnop_readlink_args *ap)
 	if (!vnode_islnk(ap->a_vp)) {
 		return EINVAL;
 	}
-	struct apfs_fs *fs = enter(node->volume);
-	int error = leave(node->volume,
+	const struct apfs_fs *fs = enter_shared(node->volume);
+	int error = leave_shared(node->volume,
 	    apfs_read_link(fs, &node->volume->target, node->attributes.id, emit_data, &transfer));
 	return send(&transfer, ap->a_uio, NULL, false, error);
 }
@@ -1890,8 +1909,8 @@ op_listxattr(struct vnop_listxattr_args *ap)
 		.show = (ap->a_options & XATTR_SHOWCOMPRESSION) != 0,
 	};
 
-	struct apfs_fs *fs = enter(node->volume);
-	int error = leave(node->volume,
+	const struct apfs_fs *fs = enter_shared(node->volume);
+	int error = leave_shared(node->volume,
 	    apfs_xattrs(fs, &node->volume->target, node->attributes.id, emit_name, &transfer));
 	return send(&transfer, ap->a_uio, ap->a_size, true, error);
 }
@@ -2195,8 +2214,8 @@ static int
 find_snapshot(struct volume *volume, const char *name, size_t len, uint64_t *id)
 {
 	struct search search = { name, len, 0 };
-	struct apfs_fs *fs = enter(volume);
-	int error = leave(volume, apfs_snapshots(fs, &volume->target, match_snapshot, &search));
+	const struct apfs_fs *fs = enter_shared(volume);
+	int error = leave_shared(volume, apfs_snapshots(fs, &volume->target, match_snapshot, &search));
 	*id = search.id;
 	return error == 0 && search.id == 0 ? ENOENT : error;
 }
@@ -2303,8 +2322,8 @@ op_snapshot_readdir(struct vnop_readdir_args *ap)
 	int error = start_listing(&skipping.listing, ap, SNAPSHOTS_ID, ROOT_ID);
 	if (error == 0 && !skipping.listing.full) {
 		skipping.skip = skipping.listing.position - DOT_ENTRIES;
-		struct apfs_fs *fs = enter(volume);
-		error = leave(volume, apfs_snapshots(fs, &volume->target, emit_snapshot, &skipping));
+		const struct apfs_fs *fs = enter_shared(volume);
+		error = leave_shared(volume, apfs_snapshots(fs, &volume->target, emit_snapshot, &skipping));
 	}
 	return finish_listing(&skipping.listing, ap, error);
 }
@@ -2405,10 +2424,10 @@ open_device(struct volume *volume, vfs_context_t context)
 		return error;
 	}
 	volume->disk = (struct apfs_device){ read_device, write_nothing, flush_nothing };
-	volume->own.lock = lck_mtx_alloc_init(lock_group, LCK_ATTR_NULL);
+	volume->own.lock = lck_rw_alloc_init(lock_group, LCK_ATTR_NULL);
 	error = apfs_open(&volume->disk, false, &volume->own.fs);
 	if (error) {
-		lck_mtx_free(volume->own.lock, lock_group);
+		lck_rw_free(volume->own.lock, lock_group);
 		return error;
 	}
 	volume->container = &volume->own;
@@ -2449,7 +2468,7 @@ close_volume(struct volume *volume)
 {
 	if (volume->container == &volume->own) {
 		apfs_close(volume->own.fs);
-		lck_mtx_free(volume->own.lock, lock_group);
+		lck_rw_free(volume->own.lock, lock_group);
 	} else if (volume->container != NULL) {
 		apfs_media_release(volume->container);
 	}
@@ -2466,8 +2485,8 @@ update_info(struct volume *volume)
 static int
 check_volume(struct volume *volume)
 {
-	struct apfs_fs *fs = enter(volume);
-	return leave(volume, apfs_volume_check(fs, &volume->target));
+	const struct apfs_fs *fs = enter_shared(volume);
+	return leave_shared(volume, apfs_volume_check(fs, &volume->target));
 }
 
 /* Our own addition to the arguments of mount, after the name of the device. */

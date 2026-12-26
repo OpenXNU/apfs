@@ -18,10 +18,10 @@ struct apfs_device {
 	int (*flush)(struct apfs_device *device);
 };
 
-/* Every call that takes the file system needs the lock. */
+/* Calls that take a constant file system may share the lock, all others need it alone. */
 struct apfs_container {
 	struct apfs_fs *fs;
-	lck_mtx_t *lock;
+	lck_rw_t *lock;
 	void *owner;
 };
 

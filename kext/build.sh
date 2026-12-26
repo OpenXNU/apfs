@@ -16,7 +16,7 @@ cp Info.plist "$bundle/"
 compile() {
 	source=$1
 	shift
-	"$CC" -mmacosx-version-min=11.0 -isysroot "$SDKROOT" -Os -Wall -Wextra -Wno-unused-parameter \
+	"$CC" -mmacosx-version-min=11.0 -isysroot "$SDKROOT" -Os -Wall -Wextra -Werror=incompatible-pointer-types-discards-qualifiers -Wno-unused-parameter \
 		-mkernel -mno-red-zone -fno-builtin -fno-common -fno-stack-protector -fvisibility=hidden -nostdinc \
 		-DKERNEL=1 -DTARGET_OS_OSX=1 -D__APPLE_API_PRIVATE=1 "$@" \
 		-isystem "$framework/Headers" -idirafter "$SDKROOT/usr/include" \

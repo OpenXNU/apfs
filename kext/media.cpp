@@ -20,6 +20,7 @@
 #define CACHE_SHARE 32
 #define CACHE_MIN (16ull << 20)
 #define CACHE_MAX (256ull << 20)
+#define CACHE_LOCKS 64
 #define COMMIT_SECONDS 5
 
 enum {
@@ -91,6 +92,8 @@ struct cached_chunk {
 	uint64_t offset;
 	uint64_t used;
 	char *data;
+	bool busy;
+	bool wanted;
 };
 
 struct media_device {
@@ -100,6 +103,7 @@ struct media_device {
 	struct cached_chunk *cache;
 	uint64_t sets;
 	uint64_t clock;
+	IOLock *locks[CACHE_LOCKS];
 };
 
 struct create_request {
@@ -151,7 +155,7 @@ class AppleAPFSContainer : public IOPartitionScheme
 
 	OSArray *volumes;
 	OSSet *clients;
-	IOLock *lock;
+	IORWLock *lock;
 	struct media_device disk;
 	bool closing;
 	bool running;
@@ -222,6 +226,20 @@ transfer(struct media_device *disk, uint64_t offset, void *buf, size_t len, bool
 	if (write && (start != offset || size != len)) {
 		return EINVAL;
 	}
+	if (!write && start == offset && size == len) {
+		IOMemoryDescriptor *target = IOMemoryDescriptor::withAddress(buf, len, kIODirectionIn);
+		if (target == NULL) {
+			return ENOMEM;
+		}
+		IOReturn status = target->prepare();
+		if (status == kIOReturnSuccess) {
+			status = disk->media->read(disk->client, offset, target);
+			target->complete();
+		}
+		target->release();
+		return status == kIOReturnSuccess ? 0 : EIO;
+	}
+	/* Written data can be in pages that are being cleaned, which cannot be prepared again. */
 	IOBufferMemoryDescriptor *data = IOBufferMemoryDescriptor::withCapacity(size,
 	    write ? kIODirectionOut : kIODirectionIn);
 	if (data == NULL) {
@@ -242,36 +260,36 @@ transfer(struct media_device *disk, uint64_t offset, void *buf, size_t len, bool
 	return status == kIOReturnSuccess ? 0 : EIO;
 }
 
-/* The chunk at an offset. When it is not cached, `take` gives the longest unused place for it. */
-static struct cached_chunk *
-cached(struct media_device *disk, uint64_t offset, bool take)
+static uint64_t
+cache_set(const struct media_device *disk, uint64_t offset)
 {
-	struct cached_chunk *set = &disk->cache[offset / CHUNK % disk->sets * WAYS];
-	struct cached_chunk *oldest = set;
+	return offset / CHUNK % disk->sets;
+}
+
+static struct cached_chunk *
+cached(struct media_device *disk, uint64_t offset)
+{
+	struct cached_chunk *set = &disk->cache[cache_set(disk, offset) * WAYS];
 	for (struct cached_chunk *chunk = set; chunk < set + WAYS; chunk++) {
 		if (chunk->data != NULL && chunk->offset == offset) {
 			return chunk;
 		}
-		if (chunk->used < oldest->used) {
+	}
+	return NULL;
+}
+
+/* The longest unused place that no other thread is filling. */
+static struct cached_chunk *
+free_place(struct media_device *disk, uint64_t offset)
+{
+	struct cached_chunk *set = &disk->cache[cache_set(disk, offset) * WAYS];
+	struct cached_chunk *oldest = NULL;
+	for (struct cached_chunk *chunk = set; chunk < set + WAYS; chunk++) {
+		if (!chunk->busy && (oldest == NULL || chunk->used < oldest->used)) {
 			oldest = chunk;
 		}
 	}
-	return take ? oldest : NULL;
-}
-
-static void
-make_cache(struct media_device *disk)
-{
-	uint64_t memory = 0;
-	size_t size = sizeof(memory);
-	if (sysctlbyname("hw.memsize", &memory, &size, NULL, 0) != 0) {
-		memory = 0;
-	}
-	disk->sets = MIN(MAX(memory / CACHE_SHARE, CACHE_MIN), CACHE_MAX) / CHUNK / WAYS;
-	disk->cache = (struct cached_chunk *)IOMalloc(disk->sets * WAYS * sizeof(*disk->cache));
-	if (disk->cache != NULL) {
-		bzero(disk->cache, disk->sets * WAYS * sizeof(*disk->cache));
-	}
+	return oldest;
 }
 
 static void
@@ -287,6 +305,33 @@ free_cache(struct media_device *disk)
 	}
 	IOFree(disk->cache, disk->sets * WAYS * sizeof(*disk->cache));
 	disk->cache = NULL;
+	for (unsigned i = 0; i < CACHE_LOCKS; i++) {
+		if (disk->locks[i] != NULL) {
+			IOLockFree(disk->locks[i]);
+			disk->locks[i] = NULL;
+		}
+	}
+}
+
+static void
+make_cache(struct media_device *disk)
+{
+	uint64_t memory = 0;
+	size_t size = sizeof(memory);
+	if (sysctlbyname("hw.memsize", &memory, &size, NULL, 0) != 0) {
+		memory = 0;
+	}
+	disk->sets = MIN(MAX(memory / CACHE_SHARE, CACHE_MIN), CACHE_MAX) / CHUNK / WAYS;
+	disk->cache = (struct cached_chunk *)IOMalloc(disk->sets * WAYS * sizeof(*disk->cache));
+	if (disk->cache != NULL) {
+		bzero(disk->cache, disk->sets * WAYS * sizeof(*disk->cache));
+	}
+	for (unsigned i = 0; disk->cache != NULL && i < CACHE_LOCKS; i++) {
+		disk->locks[i] = IOLockAlloc();
+		if (disk->locks[i] == NULL) {
+			free_cache(disk);
+		}
+	}
 }
 
 /* Keeps what surrounds small reads, which are mostly nodes of the trees. */
@@ -298,28 +343,46 @@ read_media(struct apfs_device *device, uint64_t offset, void *buf, size_t len)
 	if (disk->cache == NULL || offset + len > start + CHUNK || start + CHUNK > disk->media->getSize()) {
 		return transfer(disk, offset, buf, len, false);
 	}
-	struct cached_chunk *chunk = cached(disk, start, true);
-	if (chunk->data == NULL) {
-		chunk->data = (char *)IOMalloc(CHUNK);
-		if (chunk->data == NULL) {
+	IOLock *lock = disk->locks[cache_set(disk, start) % CACHE_LOCKS];
+	struct cached_chunk *chunk;
+	IOLockLock(lock);
+	while ((chunk = cached(disk, start)) != NULL && chunk->busy) {
+		chunk->wanted = true;
+		IOLockSleep(lock, chunk, THREAD_UNINT);
+	}
+	if (chunk == NULL) {
+		chunk = free_place(disk, start);
+		if (chunk != NULL && chunk->data == NULL) {
+			chunk->data = (char *)IOMalloc(CHUNK);
+		}
+		if (chunk == NULL || chunk->data == NULL) {
+			IOLockUnlock(lock);
 			return transfer(disk, offset, buf, len, false);
 		}
-		chunk->offset = UINT64_MAX;
-	}
-	if (chunk->offset != start) {
-		chunk->offset = UINT64_MAX;
-		chunk->used = 0;
+		chunk->offset = start;
+		chunk->busy = true;
+		IOLockUnlock(lock);
 		int error = transfer(disk, start, chunk->data, CHUNK, false);
+		IOLockLock(lock);
+		chunk->busy = false;
+		if (chunk->wanted) {
+			chunk->wanted = false;
+			IOLockWakeup(lock, chunk, false);
+		}
 		if (error) {
+			chunk->offset = UINT64_MAX;
+			chunk->used = 0;
+			IOLockUnlock(lock);
 			return error;
 		}
-		chunk->offset = start;
 	}
-	chunk->used = ++disk->clock;
+	chunk->used = __c11_atomic_fetch_add((_Atomic(uint64_t) *)&disk->clock, 1, __ATOMIC_RELAXED) + 1;
 	memcpy(buf, chunk->data + (offset - start), len);
+	IOLockUnlock(lock);
 	return 0;
 }
 
+/* Nothing reads at the same time, so the chunks need no locks. */
 static int
 write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t len)
 {
@@ -327,7 +390,7 @@ write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t
 	int error = transfer(disk, offset, (void *)buf, len, true);
 	uint64_t end = offset + len;
 	for (uint64_t start = offset - offset % CHUNK; disk->cache != NULL && start < end; start += CHUNK) {
-		struct cached_chunk *chunk = cached(disk, start, false);
+		struct cached_chunk *chunk = cached(disk, start);
 		if (chunk == NULL) {
 			continue;
 		}
@@ -353,7 +416,7 @@ flush_media(struct apfs_device *device)
 static int
 read_uuid(IOService *client, IOMedia *media, uint8_t *uuid)
 {
-	struct media_device disk = { { read_media, write_media, flush_media }, client, media, NULL, 0, 0 };
+	struct media_device disk = { { read_media, write_media, flush_media }, client, media, NULL, 0, 0, {} };
 	struct apfs_info info;
 	struct apfs_fs *fs;
 	if (!media->open(client, 0, kIOStorageAccessReader)) {
@@ -479,10 +542,10 @@ AppleAPFSContainer::publish(uint32_t index)
 	uuid_string_t uuid;
 	char location[12];
 
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	int error = apfs_volume_info(shared.fs, &target, &info);
 	bool locked = error == 0 && apfs_volume_check(shared.fs, &target) == ENEEDAUTH;
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	AppleAPFSVolume *volume = error == 0 ? new AppleAPFSVolume : NULL;
 	if (volume == NULL) {
 		return false;
@@ -519,9 +582,9 @@ AppleAPFSContainer::publish(uint32_t index)
 			snprintf(path, sizeof(path), "%s@%s", volume->getName(), location);
 			set_strings(this, "IOAPFSPreBootDevice", path);
 		}
-		IOLockLock(lock);
+		IORWLockWrite(lock);
 		volumes->setObject(volume);
-		IOLockUnlock(lock);
+		IORWLockUnlock(lock);
 		volume->registerService();
 	}
 	volume->release();
@@ -552,11 +615,12 @@ AppleAPFSContainer::commit_loop(void *context, wait_result_t)
 {
 	AppleAPFSContainer *self = (AppleAPFSContainer *)context;
 	AbsoluteTime deadline;
+	lck_rw_t *shared = self->shared.lock;
 
-	IOLockLock(self->lock);
+	IORWLockWrite(self->lock);
 	while (!self->closing) {
 		clock_interval_to_deadline(COMMIT_SECONDS, kSecondScale, (uint64_t *)&deadline);
-		IOLockSleepDeadline(self->lock, &self->closing, deadline, THREAD_UNINT);
+		lck_rw_sleep_deadline(shared, LCK_SLEEP_EXCLUSIVE, &self->closing, THREAD_UNINT, deadline);
 		if (!self->closing && apfs_has_changes(self->shared.fs)) {
 			int error = apfs_commit(self->shared.fs, false);
 			if (error) {
@@ -566,8 +630,8 @@ AppleAPFSContainer::commit_loop(void *context, wait_result_t)
 		}
 	}
 	self->running = false;
-	IOLockWakeup(self->lock, &self->running, false);
-	IOLockUnlock(self->lock);
+	thread_wakeup(&self->running);
+	IORWLockUnlock(self->lock);
 	thread_terminate(current_thread());
 }
 
@@ -607,15 +671,15 @@ AppleAPFSContainer::close_container()
 	if (shared.fs == NULL) {
 		return;
 	}
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	closing = true;
-	IOLockWakeup(lock, &closing, false);
+	thread_wakeup(&closing);
 	while (running) {
-		IOLockSleep(lock, &running, THREAD_UNINT);
+		lck_rw_sleep(shared.lock, LCK_SLEEP_EXCLUSIVE, &running, THREAD_UNINT);
 	}
 	apfs_close(shared.fs);
 	shared.fs = NULL;
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	disk.media->close(this);
 }
 
@@ -630,9 +694,9 @@ AppleAPFSContainer::start(IOService *provider)
 	}
 	volumes = OSArray::withCapacity(4);
 	clients = OSSet::withCapacity(4);
-	lock = IOLockAlloc();
+	lock = IORWLockAlloc();
 	shared.owner = this;
-	shared.lock = lock != NULL ? IOLockGetMachLock(lock) : NULL;
+	shared.lock = lock != NULL ? IORWLockGetMachLock(lock) : NULL;
 	if (volumes == NULL || clients == NULL || lock == NULL || !open_container(media)) {
 		super::stop(provider);
 		return false;
@@ -675,7 +739,7 @@ AppleAPFSContainer::free()
 {
 	free_cache(&disk);
 	if (lock != NULL) {
-		IOLockFree(lock);
+		IORWLockFree(lock);
 	}
 	OSSafeReleaseNULL(volumes);
 	OSSafeReleaseNULL(clients);
@@ -698,7 +762,7 @@ AppleAPFSContainer::volume(uint32_t index)
 int
 AppleAPFSContainer::remove(uint32_t index)
 {
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	AppleAPFSVolume *found = volume(index);
 	int error = found == NULL || shared.fs == NULL ? ENOENT : 0;
 	if (error == 0 && (clients->containsObject(found) || apfs_is_mounted(&shared, index))) {
@@ -711,7 +775,7 @@ AppleAPFSContainer::remove(uint32_t index)
 		found->retain();
 		volumes->removeObject(volumes->getNextIndexOfObject(found, 0));
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	if (error == 0) {
 		found->terminate();
 		found->release();
@@ -723,23 +787,23 @@ AppleAPFSContainer::remove(uint32_t index)
 void
 AppleAPFSContainer::set_locked(uint32_t index, bool locked)
 {
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	AppleAPFSVolume *found = volume(index);
 	if (found != NULL) {
 		found->setProperty("Locked", locked);
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 }
 
 int
 AppleAPFSContainer::role(uint32_t index, uint16_t *role)
 {
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	AppleAPFSVolume *found = volume(index);
 	if (found != NULL) {
 		*role = found->info.role;
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	return found != NULL ? 0 : ENOENT;
 }
 
@@ -749,7 +813,7 @@ AppleAPFSContainer::find(uint16_t role, const uint8_t *group, uint32_t *index, u
 	static const uint8_t none[16] = {};
 	bool grouped = (role == ROLE_SYSTEM || role == ROLE_DATA) && memcmp(group, none, sizeof(none)) != 0;
 	int error = ENOENT;
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	for (unsigned i = 0; error != 0 && i < volumes->getCount(); i++) {
 		AppleAPFSVolume *volume = (AppleAPFSVolume *)volumes->getObject(i);
 		OSNumber *major = OSDynamicCast(OSNumber, volume->getProperty(kIOBSDMajorKey));
@@ -765,7 +829,7 @@ AppleAPFSContainer::find(uint16_t role, const uint8_t *group, uint32_t *index, u
 			error = 0;
 		}
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	return error;
 }
 
@@ -773,7 +837,7 @@ bool
 AppleAPFSContainer::name(uint32_t index, char *name, size_t size)
 {
 	bool found = false;
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	for (unsigned i = 0; !found && i < volumes->getCount(); i++) {
 		AppleAPFSVolume *volume = (AppleAPFSVolume *)volumes->getObject(i);
 		OSString *device = OSDynamicCast(OSString, volume->getProperty(kIOBSDNameKey));
@@ -782,7 +846,7 @@ AppleAPFSContainer::name(uint32_t index, char *name, size_t size)
 			found = true;
 		}
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	return found;
 }
 
@@ -854,12 +918,12 @@ AppleAPFSContainer::create(const struct create_request *request, uint32_t *index
 	}
 	memcpy(secret, request->secret, (size_t)len);
 	resolve_secret(secret, &len);
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	int error = shared.fs == NULL ? ENXIO : apfs_create_volume(shared.fs, &info, secret, (size_t)len, apfs_now());
 	if (error == 0) {
 		error = apfs_commit(shared.fs, false);
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	free_secret(secret);
 	if (error == 0 && !publish(info.index)) {
 		error = EIO;
@@ -898,9 +962,9 @@ AppleAPFSContainer::copy_space()
 	if (report == NULL) {
 		return NULL;
 	}
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	if (shared.fs == NULL) {
-		IOLockUnlock(lock);
+		IORWLockUnlock(lock);
 		return report;
 	}
 	for (unsigned i = 0; i < volumes->getCount(); i++) {
@@ -930,7 +994,7 @@ AppleAPFSContainer::copy_space()
 		set_number(entry, "Volume count", volumes->getCount(), 32);
 		add_entry(report, getProvider(), entry);
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	return report;
 }
 
@@ -979,7 +1043,7 @@ AppleAPFSContainer::check_secret(const struct secret_request *request, uint8_t *
 	char *secret;
 	int error = copy_secret(request->secret, &len, &secret);
 	if (error == 0) {
-		IOLockLock(lock);
+		IORWLockWrite(lock);
 		error = apfs_check_secret(shared.fs, request->index, wanted, secret, (size_t)len, user);
 		if (error == 0 && !request->only_check) {
 			error = apfs_unlock(shared.fs, request->index, secret, (size_t)len);
@@ -988,7 +1052,7 @@ AppleAPFSContainer::check_secret(const struct secret_request *request, uint8_t *
 				found->setProperty("Locked", false);
 			}
 		}
-		IOLockUnlock(lock);
+		IORWLockUnlock(lock);
 	}
 	free_secret(secret);
 	return to_return(error);
@@ -1008,10 +1072,10 @@ AppleAPFSContainer::set_record(const struct record_request *request)
 			error = copy_secret(request->secret, &len, &secret);
 		}
 		if (error == 0) {
-			IOLockLock(lock);
+			IORWLockWrite(lock);
 			error = shared.fs == NULL ? ENXIO : apfs_set_secret_hint(shared.fs, request->index, request->user,
 			    secret, (size_t)len, apfs_now());
-			IOLockUnlock(lock);
+			IORWLockUnlock(lock);
 		}
 		free_secret(secret);
 		return to_return(error);
@@ -1035,7 +1099,7 @@ AppleAPFSContainer::set_record(const struct record_request *request)
 		error = copy_secret(record.data, &record.len, &secret);
 	}
 	if (error == 0) {
-		IOLockLock(lock);
+		IORWLockWrite(lock);
 		error = shared.fs == NULL ? ENXIO :
 		    apfs_check_secret(shared.fs, request->index, request->user, known, (size_t)len, known_user);
 		if (error == 0) {
@@ -1045,7 +1109,7 @@ AppleAPFSContainer::set_record(const struct record_request *request)
 		if (error == 0) {
 			error = apfs_commit(shared.fs, false);
 		}
-		IOLockUnlock(lock);
+		IORWLockUnlock(lock);
 	}
 	free_secret(known);
 	free_secret(secret);
@@ -1092,7 +1156,7 @@ AppleAPFSContainer::manage_users(uint32_t selector, IOExternalMethodArguments *a
 	if ((selector == SELECT_USER_RECORD || selector == SELECT_REMOVE_USER) && !read_request(args, &request)) {
 		return kIOReturnBadArgument;
 	}
-	IOLockLock(lock);
+	IORWLockWrite(lock);
 	int error = shared.fs == NULL ? ENXIO : 0;
 	if (error == 0) {
 		switch (selector) {
@@ -1118,7 +1182,7 @@ AppleAPFSContainer::manage_users(uint32_t selector, IOExternalMethodArguments *a
 		}
 		}
 	}
-	IOLockUnlock(lock);
+	IORWLockUnlock(lock);
 	if (error) {
 		return to_return(error);
 	}

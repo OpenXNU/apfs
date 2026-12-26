@@ -1,6 +1,5 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
-use core::cell::RefCell;
 
 use crate::{Device, DeviceMut, ReadError, Result};
 
@@ -8,7 +7,7 @@ use crate::{Device, DeviceMut, ReadError, Result};
 pub struct Overlay<D> {
     device: D,
     block_size: u64,
-    dirty: RefCell<BTreeMap<u64, Vec<u8>>>,
+    dirty: BTreeMap<u64, Vec<u8>>,
 }
 
 impl<D> Overlay<D> {
@@ -16,7 +15,7 @@ impl<D> Overlay<D> {
         Self {
             device,
             block_size: 0,
-            dirty: RefCell::default(),
+            dirty: BTreeMap::new(),
         }
     }
 
@@ -24,16 +23,16 @@ impl<D> Overlay<D> {
         self.block_size = u64::from(size);
     }
 
-    pub(super) fn put(&self, block: u64, data: Vec<u8>) {
-        self.dirty.borrow_mut().insert(block, data);
+    pub(super) fn put(&mut self, block: u64, data: Vec<u8>) {
+        self.dirty.insert(block, data);
     }
 
-    pub(super) fn forget(&self, block: u64) {
-        self.dirty.borrow_mut().remove(&block);
+    pub(super) fn forget(&mut self, block: u64) {
+        self.dirty.remove(&block);
     }
 
     pub(super) fn dirty_blocks(&self) -> usize {
-        self.dirty.borrow().len()
+        self.dirty.len()
     }
 }
 
@@ -42,19 +41,18 @@ impl<D: DeviceMut> Overlay<D> {
         &self.device
     }
 
-    pub(super) fn write_back(&self) -> Result<()> {
-        let mut dirty = self.dirty.borrow_mut();
-        for (block, data) in dirty.iter() {
+    pub(super) fn write_back(&mut self) -> Result<()> {
+        for (block, data) in &self.dirty {
             self.device.write_at(block * self.block_size, data)?;
         }
-        dirty.clear();
+        self.dirty.clear();
         Ok(())
     }
 }
 
 impl<D: Device> Device for Overlay<D> {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> core::result::Result<(), ReadError> {
-        let dirty = self.dirty.borrow();
+        let dirty = &self.dirty;
         if dirty.is_empty() {
             return self.device.read_at(offset, buf);
         }

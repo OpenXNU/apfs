@@ -130,14 +130,18 @@ pub(crate) fn finish(data: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u3
 
 fn checksum(body: &[u8]) -> u64 {
     const MOD: u64 = 0xffff_ffff;
-    let (lo, hi) = body
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .fold((0, 0), |(lo, hi), word| {
-            let lo = (lo + u64::from(u32::from_le_bytes(*word))) % MOD;
-            (lo, (hi + lo) % MOD)
-        });
+    // The sums of 64 KiB, the largest block, stay below 2^60.
+    let (lo, hi) = body.chunks(1 << 16).fold((0, 0), |(lo, hi), part| {
+        let (lo, hi) = part
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .fold((lo, hi), |(lo, hi), word| {
+                let lo = lo + u64::from(u32::from_le_bytes(*word));
+                (lo, hi + lo)
+            });
+        (lo % MOD, hi % MOD)
+    });
     let first = MOD - (lo + hi) % MOD;
     let second = MOD - (lo + first) % MOD;
     second << 32 | first

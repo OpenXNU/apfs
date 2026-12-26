@@ -323,7 +323,7 @@ impl<D: DeviceMut> Filesystem<D> {
         let data = &mut self.superblock;
         put_u64(data, 160, block)?;
         put_u64(data, 96, xid + 1)?;
-        self.space.commit(&self.container, data, xid)?;
+        self.space.commit(&mut self.container, data, xid)?;
         self.container.device.write_back()?;
         let device = self.container.device.device();
         device.flush()?;
