@@ -1573,6 +1573,7 @@ fn a_compression_flag_without_its_header_is_ignored() {
         ..Attributes::default()
     };
     fs.set_attributes(0, id, &flags, NOW).unwrap();
+    assert_eq!(fs.volume(0).unwrap().inode(id).unwrap().flags, 0);
     let read = |fs: &Filesystem<Disk<'_>>| {
         let volume = fs.volume(0).unwrap();
         let inode = volume.inode(id).unwrap();
@@ -1589,6 +1590,7 @@ fn a_compression_flag_without_its_header_is_ignored() {
     header.extend(b"small");
     fs.set_xattr(0, id, "com.apple.decmpfs", &header, NOW)
         .unwrap();
+    fs.set_attributes(0, id, &flags, NOW).unwrap();
     assert_eq!(read(&fs), b"small");
     fs.write(0, id, 0, b"S", NOW).unwrap();
     assert_eq!(read(&fs), b"Small");

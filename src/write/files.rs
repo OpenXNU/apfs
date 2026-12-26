@@ -516,6 +516,17 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<()> {
         self.begin(volume, now, 0)?;
         let mut inode = self.inode_record(volume, id)?;
+        // The flag is only for files that already have a compression header.
+        let flags = match new.flags {
+            Some(flags) if flags & COMPRESSED != 0 => {
+                match self.volume(volume)?.xattr_source(id, HEADER_XATTR) {
+                    Ok(_) => Some(flags),
+                    Err(Error::NotFound) => Some(flags & !COMPRESSED),
+                    Err(error) => return Err(error),
+                }
+            }
+            flags => flags,
+        };
         self.run(|fs| {
             if let Some(mode) = new.mode {
                 let kind = inode.mode()? & 0xf000;
@@ -524,7 +535,7 @@ impl<D: DeviceMut> Filesystem<D> {
             for (at, value) in [
                 (InodeRecord::UID, new.uid),
                 (InodeRecord::GID, new.gid),
-                (InodeRecord::FLAGS, new.flags),
+                (InodeRecord::FLAGS, flags),
                 (InodeRecord::PROTECTION, new.protection),
             ] {
                 if let Some(value) = value {
