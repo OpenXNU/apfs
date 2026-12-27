@@ -104,7 +104,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Greatest record that is not after `key`.
     pub(super) fn floor(&self, target: &Target, key: &[u8]) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         let tree = self.tree(target)?;
         let mut node = tree.load(target.root, None)?;
@@ -130,7 +129,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok((target.order.compare(&at, key)? == Ordering::Equal).then_some(val))
     }
 
-    /// Changes one record and returns the new root.
     pub(super) fn edit(&mut self, target: &Target, key: &[u8], edit: Edit<'_>) -> Result<u64> {
         let mut change = Change::default();
         match self.edit_node(target, target.root, None, key, &edit, &mut change)? {
@@ -360,7 +358,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(Outcome::Replaced(alloc::vec![(Vec::new(), root)]))
     }
 
-    /// Replaces a root that has a single child with that child when it fits.
     fn pull_up(
         &mut self,
         target: &Target,
@@ -465,7 +462,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.set_map_root(owner, root)
     }
 
-    /// Points a virtual object at a new block and frees the old one unless a snapshot needs it.
     pub(super) fn assign(&mut self, owner: Owner, oid: u64, block: u64) -> Result<()> {
         let mut val = [0; 16];
         if self.key(owner)?.is_some() {
@@ -503,7 +499,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.free(owner, (old.block, 1))
     }
 
-    /// An empty tree in a new block. Virtual trees get a new object number.
     pub(super) fn new_tree(&mut self, target: &Target) -> Result<u64> {
         let (flags, key, val) = match target.subtype {
             ObjectType::Omap => (PHYSICAL_TREE, 16, 16),

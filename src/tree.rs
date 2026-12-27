@@ -169,7 +169,6 @@ impl Node {
         )
     }
 
-    /// Number of leading records whose key satisfies `before`.
     fn partition<K: Key>(&self, before: impl Fn(&K) -> bool) -> Result<usize> {
         let (mut lo, mut hi) = (0, self.count);
         while lo < hi {
@@ -187,7 +186,6 @@ impl Node {
 impl<'c, D: Device> Tree<'c, D> {
     fn load_child(&self, node: &Node, index: usize) -> Result<Node> {
         let child = node.child(index)?;
-        // Not documented: a hashed tree numbers its nodes relative to the root.
         let oid = match self.space {
             Space::Virtual { .. } if node.shape.hashed => self.root.checked_add(child),
             _ => Some(child),
@@ -195,7 +193,6 @@ impl<'c, D: Device> Tree<'c, D> {
         self.load(oid.ok_or(Error::Corrupt("tree node number"))?, Some(node))
     }
 
-    /// Checks the hash of every node, passes all records to `visit` and returns the node count.
     pub fn verify(
         self,
         root_hash: &Hash,
@@ -294,13 +291,11 @@ impl<'c, D: Device> Tree<'c, D> {
         }
     }
 
-    /// Last record at or before `target`.
     pub fn floor<K: Key>(self, target: &K) -> Result<Option<Cursor<'c, D>>> {
         let (cursor, rank) = self.descend(|key: &K| key <= target)?;
         Ok((rank > 0).then_some(cursor))
     }
 
-    /// First record at or after `target`.
     pub fn ceil<K: Key>(self, target: &K) -> Result<Option<Cursor<'c, D>>> {
         let (mut cursor, rank) = self.descend(|key: &K| key < target)?;
         if cursor.path.last().is_none_or(|leaf| leaf.node.count == 0) {

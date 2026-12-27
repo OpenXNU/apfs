@@ -12,12 +12,10 @@ use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
 
 const TREE: u32 = ObjectType::TreeRoot as u32;
-/// Fields of the volume superblock.
 const REVERT_TO: usize = 160;
 const ROOT_FROM: usize = 968;
 const NAMES: u64 = u64::MAX >> 4;
 
-/// A version of an object that only the deleted snapshot used.
 struct Unused {
     key: OmapKey,
     block: Option<u64>,
@@ -29,7 +27,6 @@ struct Version {
     deleted: bool,
 }
 
-/// Versions of one object that no snapshot in `kept` and not the current state can see.
 fn unused_versions(oid: u64, versions: &[Version], kept: &[u64], unused: &mut Vec<Unused>) {
     let mut older = false;
     for (index, version) in versions.iter().enumerate() {
@@ -53,7 +50,6 @@ fn unused_versions(oid: u64, versions: &[Version], kept: &[u64], unused: &mut Ve
 }
 
 impl<D: DeviceMut> Filesystem<D> {
-    /// Keeps the current state of a volume under a name. Commits at once.
     pub fn create_snapshot(&mut self, volume: usize, name: &str, now: u64) -> Result<u64> {
         self.begin(volume, now, 16)?;
         if name.is_empty() || name.len() > MAX_VOLUME_NAME || name.contains('\0') {
@@ -148,7 +144,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Deletes a snapshot and frees what only it was using.
     pub fn delete_snapshot(&mut self, volume: usize, name: &str, now: u64) -> Result<()> {
         self.begin(volume, now, 16)?;
         let xid = self.find_snapshot(volume, name)?;
@@ -179,12 +174,10 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Makes `finish_revert` go back to a snapshot. Commits at once.
     pub fn request_revert(&mut self, volume: usize, name: &str, now: u64) -> Result<()> {
         self.point_to_snapshot(volume, REVERT_TO, Some(name), now)
     }
 
-    /// Chooses the snapshot that a system starts from. Commits at once.
     pub fn set_root_snapshot(&mut self, volume: usize, name: Option<&str>, now: u64) -> Result<()> {
         self.point_to_snapshot(volume, ROOT_FROM, name, now)
     }
@@ -202,7 +195,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.commit()
     }
 
-    /// Goes back to the snapshot that was asked for, if any. The volume must not be in use.
     pub fn finish_revert(&mut self, volume: usize, now: u64) -> Result<bool> {
         let xid = self.volume(volume)?.revert_to;
         if xid == 0 {
@@ -232,7 +224,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(true)
     }
 
-    /// Frees everything that was written after the newest snapshot.
     fn drop_changes(&mut self, volume: usize, xid: u64) -> Result<()> {
         let owner = Owner::Volume(volume);
         let mut target = self.references(volume)?;
@@ -283,7 +274,6 @@ impl<D: DeviceMut> Filesystem<D> {
             .container
             .read_object(u64_at(&info, 8)?, ObjectType::Volume)?;
         let data = &mut self.state_mut(volume)?.data;
-        // The type and number of the record tree, the file counts and the name.
         for part in [116..120, 136..144, 184..216, 704..964] {
             let from = old.get(part.clone()).ok_or(Error::Failed)?;
             data.get_mut(part)
@@ -338,7 +328,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok((target, info))
     }
 
-    /// Moves the extent records of a snapshot to the next snapshot or to the current state.
     fn merge_references(&mut self, volume: usize, xid: u64, kept: &[u64]) -> Result<()> {
         let (old, _) = self.snapshot_references(volume, xid)?;
         let next = kept.iter().find(|other| **other > xid).copied();

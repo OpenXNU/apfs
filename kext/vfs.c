@@ -52,7 +52,6 @@ errno_t VNOP_CLOSE(vnode_t vp, int flags, vfs_context_t context);
 #define MAX_SECRET 512
 #define LIST_SIZE (32 * 1024)
 
-/* Limits of the free blocks, numbered like those of HFS. */
 #define IOC_SET_VERY_LOW _IOW('h', 20, uint32_t)
 #define IOC_SET_LOW _IOW('h', 21, uint32_t)
 #define IOC_SET_DESIRED _IOW('h', 22, uint32_t)
@@ -62,7 +61,6 @@ errno_t VNOP_CLOSE(vnode_t vp, int flags, vfs_context_t context);
 #define IOC_SET_NEAR_LOW _IOW('J', 17, uint32_t)
 #define IOC_GET_NEAR_LOW _IOR('J', 18, uint32_t)
 
-/* What libignition, launchd and others pass to ask for the device of a volume. */
 struct role_request {
 	uint16_t options;
 	uint16_t role;
@@ -99,9 +97,10 @@ struct node {
 	bool wanted;
 	bool orphan;
 	bool gone;
-	bool compress_later;    /* flagged as compressed, but the header is still missing */
+	bool compress_later;
 	lck_rw_t *lock;
 	uint64_t next_read;
+	uint64_t pending_size;
 	struct apfs_inode *inode;
 	struct apfs_attributes attributes;
 };
@@ -291,8 +290,14 @@ refresh(struct node *node)
 {
 	struct apfs_inode *inode;
 	struct volume *volume = node->volume;
+	uint64_t pending = node->pending_size;
 	int error = apfs_inode_open(volume->container->fs, &volume->target, node->attributes.id, &node->attributes, &inode);
 	if (error == 0) {
+		if (pending > node->attributes.size) {
+			node->attributes.size = pending;
+		} else if (pending != 0) {
+			node->pending_size = 0;
+		}
 		if (node->inode != NULL) {
 			apfs_inode_close(node->inode);
 		}
@@ -458,7 +463,6 @@ hidden(const struct transfer *transfer, const char *name, size_t len)
 	return false;
 }
 
-/* Adds to a buffer that is copied out after the container is unlocked. */
 static bool
 collect(struct transfer *transfer, const char *data, size_t len, size_t more)
 {
@@ -516,7 +520,6 @@ data_volume(struct volume *volume)
 	return found;
 }
 
-/* A firmlink is a directory that stands for one on the data volume, named by an attribute. */
 static int
 follow_firmlink(vnode_t *vpp)
 {
@@ -570,7 +573,6 @@ follow_firmlink(vnode_t *vpp)
 	return error;
 }
 
-/* Firmlinks hold both of their directories, so they are undone before either volume goes. */
 static void
 drop_firmlinks(struct volume *volume)
 {
@@ -644,7 +646,6 @@ op_lookup(struct vnop_lookup_args *ap)
 	}
 	error = get_vnode(dir->volume, vnode_mount(ap->a_dvp), id, ap->a_dvp, name, ap->a_vpp);
 	if (error == 0 && (((struct node *)vnode_fsnode(*ap->a_vpp))->attributes.flags & FIRMLINK_FLAG)) {
-		/* Where it leads changes when the data volume is mounted. */
 		name->cn_flags &= ~MAKEENTRY;
 		error = follow_firmlink(ap->a_vpp);
 	}
@@ -737,7 +738,6 @@ read_pages(struct node *node, uint64_t offset, char *pages, size_t len)
 	return error;
 }
 
-/* Reads the missing pages of a range. Pages that are there may be newer than the disk. */
 static int
 fill_cache(vnode_t vp, uint64_t offset, uint32_t len)
 {
@@ -830,6 +830,34 @@ read_file(vnode_t vp, uio_t uio)
 }
 
 static int
+read_file_nocache(vnode_t vp, uio_t uio)
+{
+	struct node *node = vnode_fsnode(vp);
+	uint64_t size = node->attributes.size;
+	size_t bsz = (size_t)MIN((uint64_t)uio_resid(uio), READ_AHEAD);
+	void *bounce = IOMalloc(bsz);
+	if (bounce == NULL) {
+		return ENOMEM;
+	}
+	int error = 0;
+	while (error == 0 && uio_resid(uio) > 0 && (uint64_t)uio_offset(uio) < size) {
+		uint64_t offset = (uint64_t)uio_offset(uio);
+		size_t want = (size_t)MIN((uint64_t)MIN((uint64_t)uio_resid(uio), bsz), size - offset);
+		size_t done = 0;
+		const struct apfs_fs *fs = enter_shared(node->volume);
+		error = leave_shared(node->volume,
+		    apfs_read(fs, &node->volume->target, node->inode, offset, bounce, want, &done));
+		if (error == 0) {
+			error = done == 0 ? EIO : uiomove(bounce, (int)done, uio);
+		}
+	}
+	IOFree(bounce, bsz);
+	return error;
+}
+
+static int flush_node(vnode_t vp);
+
+static int
 op_read(struct vnop_read_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
@@ -842,6 +870,16 @@ op_read(struct vnop_read_args *ap)
 	}
 	if (uio_offset(ap->a_uio) < 0) {
 		return EINVAL;
+	}
+	if (ap->a_ioflag & IO_NOCACHE) {
+		int err = flush_node(ap->a_vp);
+		if (err) {
+			return err;
+		}
+		lck_rw_lock_shared(node->lock);
+		int error = read_file_nocache(ap->a_vp, ap->a_uio);
+		lck_rw_unlock_shared(node->lock);
+		return error;
 	}
 	lck_rw_lock_shared(node->lock);
 	int error = read_file(ap->a_vp, ap->a_uio);
@@ -903,7 +941,6 @@ op_pageout(struct vnop_pageout_args *ap)
 	} else if (ap->a_flags & (UPL_IOSYNC | UPL_MSYNC)) {
 		enter(volume);
 	} else if (!lck_rw_try_lock_exclusive(volume->container->lock)) {
-		/* The holder may be waiting for the memory that this would free. */
 		error = EAGAIN;
 	}
 	if (error == 0 && ubc_upl_map(ap->a_pl, &pages) != KERN_SUCCESS) {
@@ -948,6 +985,112 @@ drop_pages(vnode_t vp, uint64_t start, uint64_t end)
 	ubc_msync(vp, (off_t)trunc_page_64(start), (off_t)round_page_64(end), NULL, UBC_INVALIDATE);
 }
 
+static int
+flush_node(vnode_t vp)
+{
+	struct node *node = vnode_fsnode(vp);
+	struct volume *volume = node->volume;
+	if (!volume->writable || !vnode_isreg(vp) || node->gone) {
+		return 0;
+	}
+	push_pages(vp, 0, node->attributes.size);
+	if (node->pending_size != 0) {
+		struct apfs_fs *fs = enter(volume);
+		uint64_t want = node->pending_size;
+		int error = 0;
+		if (!node->gone && want != 0) {
+			struct apfs_attributes cur;
+			struct apfs_inode *tmp = NULL;
+			error = apfs_inode_open(fs, &volume->target, node->attributes.id, &cur, &tmp);
+			if (error == 0) {
+				apfs_inode_close(tmp);
+				if (cur.size < want) {
+					error = apfs_resize(fs, &volume->target, node->attributes.id, want, apfs_now());
+				}
+			}
+			node->pending_size = 0;
+			if (error == 0) {
+				error = refresh(node);
+			}
+		}
+		return leave(volume, error);
+	}
+	return 0;
+}
+
+/* Buffers regular non-compressed writes in UBC page cache; flushed on pageout/fsync/sync. The node lock is held. */
+static int
+write_buffered(vnode_t vp, uint64_t offset, const void *data, size_t len)
+{
+	struct node *node = vnode_fsnode(vp);
+	uint64_t old = node->attributes.size;
+	uint64_t end = offset + len;
+	uint64_t pstart = trunc_page_64(offset);
+	uint64_t pend = round_page_64(end);
+	uint32_t span = (uint32_t)(pend - pstart);
+	uint32_t npages = span / PAGE_SIZE;
+
+	if (end > old) {
+		node->attributes.size = end;
+		if (end > node->pending_size) {
+			node->pending_size = end;
+		}
+		ubc_setsize(vp, (off_t)end);
+	}
+	uint64_t now = apfs_now();
+	node->attributes.modified = now;
+	node->attributes.changed = now;
+
+	upl_t upl;
+	upl_page_info_t *info;
+	if (ubc_create_upl(vp, (off_t)pstart, (int)span, &upl, &info, UPL_SET_LITE) != KERN_SUCCESS) {
+		return EIO;
+	}
+	vm_offset_t pages = 0;
+	if (ubc_upl_map(upl, &pages) != KERN_SUCCESS) {
+		ubc_upl_abort_range(upl, 0, span, UPL_ABORT_FREE_ON_EMPTY);
+		return EIO;
+	}
+	int error = 0;
+	if (npages == 1) {
+		if ((offset > pstart || end < pend) && !upl_valid_page(info, 0)) {
+			if (pstart < old) {
+				error = read_pages(node, pstart, (char *)pages, PAGE_SIZE);
+			} else {
+				bzero((char *)pages, PAGE_SIZE);
+			}
+		}
+	} else {
+		if (offset > pstart && !upl_valid_page(info, 0)) {
+			if (pstart < old) {
+				error = read_pages(node, pstart, (char *)pages, PAGE_SIZE);
+			} else {
+				bzero((char *)pages, PAGE_SIZE);
+			}
+		}
+		if (error == 0 && end < pend && !upl_valid_page(info, (int)(npages - 1))) {
+			uint64_t last_off = pstart + (uint64_t)(npages - 1) * PAGE_SIZE;
+			char *last_pg = (char *)pages + (size_t)(npages - 1) * PAGE_SIZE;
+			if (last_off < old) {
+				error = read_pages(node, last_off, last_pg, PAGE_SIZE);
+			} else {
+				bzero(last_pg, PAGE_SIZE);
+			}
+		}
+	}
+	if (error == 0) {
+		memcpy((char *)pages + (offset - pstart), data, len);
+	}
+	ubc_upl_unmap(upl);
+	if (error) {
+		ubc_upl_abort_range(upl, 0, span, UPL_ABORT_FREE_ON_EMPTY);
+	} else {
+		ubc_upl_commit_range(upl, 0, span,
+		    UPL_COMMIT_FREE_ON_EMPTY | UPL_COMMIT_SET_DIRTY | UPL_COMMIT_WRITTEN_BY_KERNEL);
+	}
+	return error;
+}
+
 /* The node lock is held. */
 static int
 write_file(vnode_t vp, uint64_t offset, const void *data, size_t len)
@@ -977,10 +1120,12 @@ resize_file(vnode_t vp, uint64_t size)
 {
 	struct node *node = vnode_fsnode(vp);
 	struct volume *volume = node->volume;
-	uint64_t edge = MIN(size, node->attributes.size);
+	uint64_t old = node->attributes.size;
+	uint64_t edge = MIN(size, old);
 
-	push_pages(vp, edge, edge + 1);
+	push_pages(vp, 0, old);
 	struct apfs_fs *fs = enter(volume);
+	node->pending_size = 0;
 	int error = apfs_resize(fs, &volume->target, node->attributes.id, size, apfs_now());
 	if (error == 0) {
 		error = refresh(node);
@@ -988,12 +1133,11 @@ resize_file(vnode_t vp, uint64_t size)
 	leave(volume, 0);
 	if (error == 0) {
 		ubc_setsize(vp, (off_t)size);
-		drop_pages(vp, edge, edge + 1);
+		drop_pages(vp, edge, MAX(size, old));
 	}
 	return error;
 }
 
-/* The compression flag and header decide what a file contains. */
 static void
 content_changed(vnode_t vp, uint64_t old, bool compressed)
 {
@@ -1077,7 +1221,12 @@ op_write(struct vnop_write_args *ap)
 		if (ap->a_ioflag & IO_APPEND) {
 			offset = (off_t)node->attributes.size;
 		}
-		error = write_file(vp, (uint64_t)offset, bounce, step);
+		if (!node->attributes.compressed && !(ap->a_ioflag & (IO_NOCACHE | IO_SYNC)) &&
+		    (uint64_t)offset <= node->attributes.size) {
+			error = write_buffered(vp, (uint64_t)offset, bounce, step);
+		} else {
+			error = write_file(vp, (uint64_t)offset, bounce, step);
+		}
 		lck_rw_unlock_exclusive(node->lock);
 		if (error) {
 			uio_setresid(uio, left);
@@ -1270,7 +1419,6 @@ struct clone_batch {
 	struct clone_entry entries[CLONE_BATCH];
 };
 
-/* A directory whose contents still have to be copied. */
 struct clone_dir {
 	struct clone_dir *next;
 	uint64_t source;
@@ -1313,7 +1461,6 @@ clone_later(struct clone_job *job, uint64_t source, uint64_t target)
 	return 0;
 }
 
-/* The system decides about reading the source and who owns the copy. */
 static int
 authorize_clone(struct clone_job *job, vnode_t vp, struct vnode_attr *va)
 {
@@ -1356,7 +1503,7 @@ clone_entry(struct clone_job *job, uint64_t directory, const struct clone_entry 
 	VATTR_INIT(&va);
 	error = authorize_clone(job, vp, &va);
 	if (error == 0 && entry->kind == DT_REG) {
-		push_pages(vp, 0, ((struct node *)vnode_fsnode(vp))->attributes.size);
+		error = flush_node(vp);
 	}
 	if (error == 0) {
 		struct apfs_changes changes = {
@@ -1484,7 +1631,10 @@ op_clonefile(struct vnop_clonefile_args *ap)
 		return ENOTSUP;
 	}
 	if (vnode_isreg(ap->a_fvp)) {
-		push_pages(ap->a_fvp, 0, node->attributes.size);
+		error = flush_node(ap->a_fvp);
+		if (error) {
+			return error;
+		}
 	}
 	struct apfs_fs *fs = enter(volume);
 	if (!vnode_isdir(ap->a_fvp)) {
@@ -1642,7 +1792,6 @@ op_rename(struct vnop_rename_args *ap)
 		}
 	}
 	if (ap->a_tvp == ap->a_fvp && node->attributes.links > 1 && !vnode_isdir(ap->a_fvp)) {
-		/* Another name of the same file, both stay. */
 		return 0;
 	}
 	vnode_update_identity(ap->a_fvp, ap->a_tdvp, ap->a_tcnp->cn_nameptr, ap->a_tcnp->cn_namelen, 0,
@@ -1716,10 +1865,10 @@ op_fsync(struct vnop_fsync_args *ap)
 	if (!node->volume->writable) {
 		return 0;
 	}
-	if (vnode_isreg(ap->a_vp)) {
-		push_pages(ap->a_vp, 0, node->attributes.size);
+	int error = flush_node(ap->a_vp);
+	if (error) {
+		return error;
 	}
-	/* The commit thread is soon enough for a vnode that only leaves memory. */
 	if (ap->a_waitfor != MNT_WAIT || vnode_isrecycled(ap->a_vp)) {
 		return 0;
 	}
@@ -1745,6 +1894,7 @@ op_inactive(struct vnop_inactive_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
 	if (node->orphan) {
+		node->pending_size = 0;
 		if (vnode_isreg(ap->a_vp)) {
 			ubc_setsize(ap->a_vp, 0);
 		}
@@ -1808,7 +1958,6 @@ emit_entry(void *context, const char *name, size_t len, uint64_t id, uint8_t kin
 	return true;
 }
 
-/* Filled first and copied later, because copying may need a page from this container. */
 static int
 start_listing(struct listing *listing, struct vnop_readdir_args *ap, uint64_t id, uint64_t parent)
 {
@@ -1948,7 +2097,6 @@ op_listxattr(struct vnop_listxattr_args *ap)
 	return send(&transfer, ap->a_uio, ap->a_size, true, error);
 }
 
-/* No data removes the attribute. A part of it is written without changing the rest. */
 static int
 change_xattr(vnode_t vp, const char *name, const void *data, size_t len, uint64_t offset, bool part)
 {
@@ -2097,7 +2245,6 @@ device_by_role(struct volume *volume, struct role_request *request)
 
 static int update_info(struct volume *volume);
 
-/* Tells who watches the volume when it becomes full, and when there is enough space again. */
 static void
 check_space(struct volume *volume)
 {
@@ -2191,14 +2338,16 @@ punch_hole(vnode_t vp, const fpunchhole_t *hole)
 	uint64_t last = MIN(end, node->attributes.size);
 	int error = 0;
 	if (start < last) {
-		push_pages(vp, start, last);
-		struct apfs_fs *fs = enter(volume);
-		error = apfs_punch_hole(fs, &volume->target, node->attributes.id, start, end, apfs_now());
+		error = flush_node(vp);
 		if (error == 0) {
-			error = refresh(node);
+			struct apfs_fs *fs = enter(volume);
+			error = apfs_punch_hole(fs, &volume->target, node->attributes.id, start, end, apfs_now());
+			if (error == 0) {
+				error = refresh(node);
+			}
+			leave(volume, 0);
+			drop_pages(vp, start, last);
 		}
-		leave(volume, 0);
-		drop_pages(vp, start, last);
 	}
 	lck_rw_unlock_exclusive(node->lock);
 	return error;
@@ -2212,8 +2361,10 @@ op_ioctl(struct vnop_ioctl_args *ap)
 	case IOC_GET_DEV_BY_ROLE:
 		return device_by_role(node->volume, (struct role_request *)ap->a_data);
 	case F_FULLFSYNC:
-	case F_BARRIERFSYNC:
-		return commit(node->volume, false);
+	case F_BARRIERFSYNC: {
+		int err = flush_node(ap->a_vp);
+		return err ? err : commit(node->volume, false);
+	}
 	case FSIOC_CAS_BSDFLAGS:
 		return swap_flags(node, (struct fsioc_cas_bsdflags *)ap->a_data);
 	case F_FREEZE_FS:
@@ -2257,6 +2408,9 @@ op_reclaim(struct vnop_reclaim_args *ap)
 {
 	struct node *node = vnode_fsnode(ap->a_vp);
 
+	if (!node->orphan && !node->gone && node->pending_size != 0) {
+		flush_node(ap->a_vp);
+	}
 	finish_orphan(node);
 	lck_mtx_lock(nodes_lock);
 	unlink_node(node);
@@ -2513,7 +2667,6 @@ static const struct vnodeopv_desc fifo_table = { &fifo_ops, fifo_entries };
 static const struct vnodeopv_desc device_table = { &device_ops, device_entries };
 static const struct vnodeopv_desc snapshot_table = { &snapshot_ops, snapshot_entries };
 
-/* A device that has no volume of its own is only read. */
 static int
 open_device(struct volume *volume, vfs_context_t context)
 {
@@ -2549,7 +2702,6 @@ apfs_is_mounted(const struct apfs_container *container, uint32_t index)
 	return volume != NULL;
 }
 
-/* The last mount takes the key of an encrypted volume with it. */
 static void
 lock_volume(struct volume *volume)
 {
@@ -2590,7 +2742,6 @@ check_volume(struct volume *volume)
 	return leave_shared(volume, apfs_volume_check(fs, &volume->target));
 }
 
-/* Our own addition to the arguments of mount, after the name of the device. */
 struct unlock_args {
 	char magic[8];
 	user_addr_t secret;
@@ -2677,7 +2828,6 @@ withdraw_volume(struct volume *volume)
 	lck_mtx_unlock(nodes_lock);
 }
 
-/* Another view of the container that `from` is in. */
 static int
 mount_related(mount_t mp, struct volume *from, struct apfs_target target, int32_t fsid, bool writable)
 {
@@ -2728,7 +2878,6 @@ mount_snapshot(mount_t mp, const struct fs_snapshot_mount_args *args)
 	return error;
 }
 
-/* The kernel closes and releases this device at unmount, but leaves opening it to the file system. */
 static int
 hold_role_device(const char *path, int flags, vnode_t *out)
 {
@@ -2865,7 +3014,6 @@ fs_mount(mount_t mp, vnode_t device, user_addr_t data, vfs_context_t context)
 	}
 
 	publish_volume(volume, mp, (int32_t)dev);
-	/* The kernel calls the root file system "root_device", which is not a disk to user space. */
 	char name[32];
 	if ((vfs_flags(mp) & MNT_ROOTFS) && volume->container != &volume->own &&
 	    apfs_media_name(volume->container, volume->target.index, name, sizeof(name))) {
@@ -2987,7 +3135,7 @@ push_vnode(vnode_t vp, __unused void *context)
 {
 	struct node *node = vnode_fsnode(vp);
 	if (vnode_isreg(vp) && node != NULL) {
-		push_pages(vp, 0, node->attributes.size);
+		flush_node(vp);
 	}
 	return VNODE_RETURNED;
 }

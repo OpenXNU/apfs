@@ -17,9 +17,7 @@ const KEPT_CHECKPOINTS: u64 = 4;
 const GOOD_RUN: u64 = 64;
 const MAPPING_SIZE: usize = 40;
 const LAST_MAP: u32 = 1;
-/// Sequential inserts, empty leaves are allowed, and children are ephemeral.
 const QUEUE_FLAGS: u32 = 0xe;
-/// Space for one entry of a free queue, with its share of the headers.
 const QUEUE_ENTRY: usize = 36;
 
 pub(super) type Run = (u64, u64);
@@ -33,7 +31,6 @@ impl Bitmap {
         u64_at(&self.0, at).unwrap_or(u64::MAX) >> (bit % 64)
     }
 
-    /// First free run at or after `from` with at least `need` blocks, cut at `want`.
     fn find(&self, from: u64, end: u64, need: u64, want: u64) -> Option<Run> {
         let mut at = from;
         while at < end {
@@ -135,7 +132,6 @@ pub(super) struct Object {
     data: Vec<u8>,
 }
 
-/// The space manager together with everything else stored in the checkpoint data area.
 #[derive(Default)]
 pub(super) struct Space {
     raw: Vec<u8>,
@@ -198,7 +194,6 @@ fn read_checkpoint<D: Device>(container: &Container<D>, nx: &[u8]) -> Result<Vec
     Ok(objects)
 }
 
-/// A container that was never written after its creation has no trees for its queues yet.
 fn read_queue(objects: &mut Vec<Object>, raw: &[u8], at: usize) -> Result<Queue> {
     let root = u64_at(raw, at + 8)?;
     let mut queue = Queue {
@@ -328,14 +323,12 @@ impl Space {
         self.free + self.queue.total
     }
 
-    /// True when the queue is close to the number of nodes it may use.
     pub fn is_crowded(&self) -> bool {
         let limit = u16_at(&self.raw, MAIN_QUEUE + 24).unwrap_or(1);
         self.queue.runs.len() * 40 > usize::from(limit) * self.block_size as usize / 2
             || self.dirty_chunks + self.dirty_chunks.min(self.infos.len()) > self.pool_queue_room()
     }
 
-    /// Number of entries that surely fit in the nodes the queue of the internal pool may use.
     fn pool_queue_room(&self) -> usize {
         let limit = u16_at(&self.raw, POOL_QUEUE + 24).unwrap_or(1);
         let leaves = usize::from(limit).saturating_sub(1).max(1);
@@ -421,8 +414,6 @@ impl Space {
         Ok(())
     }
 
-    /// Frees any number of older blocks at once. They stay in use until the next commit, which
-    /// needs no more blocks when it frees them.
     pub fn retire(&mut self, runs: Vec<Run>) {
         self.retired.extend(runs);
     }
@@ -445,7 +436,6 @@ impl Space {
         }
     }
 
-    /// Up to `want` blocks in a row.
     pub fn allocate<D: Device>(
         &mut self,
         container: &Container<D>,
@@ -472,7 +462,6 @@ impl Space {
         }
     }
 
-    /// Blocks of this transaction are free again at once, older ones after the next checkpoint.
     pub fn free<D: Device>(&mut self, container: &Container<D>, xid: u64, run: Run) -> Result<()> {
         let (mut at, end) = (run.0, run.0 + run.1);
         while at < end {
@@ -627,7 +616,6 @@ impl Space {
         Ok(())
     }
 
-    /// Builds the queue tree again from the list in memory.
     fn queue_tree(queue: &mut Queue, block: usize, next_oid: &mut u64) -> Result<Vec<Object>> {
         let shape = Shape {
             key_size: 16,
@@ -723,7 +711,6 @@ impl Space {
         put_u64(&mut self.raw, at + 16, queue.oldest().unwrap_or(0))
     }
 
-    /// Writes the space manager and the rest of the checkpoint, except the superblock.
     pub fn commit<D: DeviceMut>(
         &mut self,
         container: &mut Container<Overlay<D>>,

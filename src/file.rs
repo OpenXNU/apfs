@@ -128,7 +128,6 @@ pub struct DirEntry {
     pub name: String,
     pub inode: u64,
     pub kind: FileKind,
-    /// Where `read_dir_from` continues after this entry, even if entries were removed.
     pub position: u64,
 }
 
@@ -209,7 +208,6 @@ impl Letters {
         result
     }
 
-    /// Puts combining marks in canonical order without the large buffers of a library sort.
     fn order(&mut self) {
         let class = |letter: Option<&char>| letter.map_or(0, |c| canonical_combining_class(*c));
         for end in 1..self.0.len() {
@@ -301,7 +299,6 @@ pub struct ReadDir<'c, D> {
 }
 
 impl<D: Device> ReadDir<'_, D> {
-    /// Positions are made from the name hash and a number for names with the same hash.
     fn number(&mut self, key: &[u8]) -> Result<u64> {
         let first = if self.hashed {
             u64::from(u32_at(key, 0)?) << SAME_HASH
@@ -407,7 +404,6 @@ impl<'c, D: Device> Volume<'c, D> {
             .next(|_, val| Inode::parse(id, val))
             .unwrap_or(Err(Error::NotFound))?;
         if inode.is_compressed() && inode.kind == FileKind::Regular {
-            // The flag can be set before the header is written, until then the file is plain.
             match self.xattr(id, HEADER_XATTR) {
                 Ok(header) => {
                     let header = Compressed::parse(&header)?;
@@ -665,7 +661,6 @@ mod tests {
     fn folding_matches_unicode() {
         use caseless::Caseless;
         let mut wrong = String::new();
-        // Later letters are newer than the Unicode version of the reference table.
         for letter in '\0'..'\u{a7c0}' {
             if !fold_case(letter).eq(core::iter::once(letter).default_case_fold()) {
                 wrong.push(letter);

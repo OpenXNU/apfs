@@ -11,12 +11,10 @@ use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
 
 const LENGTH: u64 = u64::MAX >> 8;
-/// The key number of an extent is the tweak of its first block.
 const TWEAK: u64 = 1 << 56;
 const KIND_SHIFT: u32 = 60;
 const NEW: u8 = 1;
 const UPDATE: u8 = 2;
-/// The key number of streams on a volume with a single key.
 pub(super) const SOFTWARE_KEY: u64 = 4;
 const NO_OWNER: u64 = u64::MAX;
 
@@ -61,7 +59,6 @@ impl Reference {
         })
     }
 
-    /// The blocks, if they were allocated after the snapshot before this record.
     pub fn new_blocks(&self) -> Option<(u64, u64)> {
         (self.kind == NEW).then_some((self.start, self.len))
     }
@@ -160,7 +157,6 @@ impl<D: DeviceMut> Filesystem<D> {
             .transpose()
     }
 
-    /// Takes the part of a record between two blocks out of the tree.
     fn cut_reference(
         &mut self,
         target: &mut Target,
@@ -178,7 +174,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(found.cut(at, stop))
     }
 
-    /// First block at or after `at` that has a record, up to `end`.
     fn next_reference(&self, target: &Target, at: u64, end: u64) -> Result<u64> {
         let first = RecordKey::first(at, RecordKey::EXTENT_REF);
         Ok(match self.tree(target)?.ceil(&first)? {
@@ -243,7 +238,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.set_references(volume, &target)
     }
 
-    /// Adds or drops one user of a range of file blocks and frees what nothing uses any more.
     fn change_reference(&mut self, volume: usize, start: u64, len: u64, delta: i32) -> Result<()> {
         let mut target = self.references(volume)?;
         let change = Reference {
@@ -283,7 +277,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.edit_records(volume, &key, Edit::Put(&extent.value()))
     }
 
-    /// Removes the file blocks between two offsets that are multiples of the block size.
     fn punch(&mut self, volume: usize, stream: &mut Stream, from: u64, to: u64) -> Result<()> {
         let block = u64::from(self.container.block_size);
         loop {
@@ -432,7 +425,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.add_reference(volume, stream.id, run.0, run.1)
     }
 
-    /// `crypto` is the tweak of the first block.
     fn write_blocks(&self, volume: usize, block: u64, crypto: u64, data: &[u8]) -> Result<()> {
         const AT_ONCE: usize = 1 << 17;
         let size = self.container.block_size;
@@ -452,7 +444,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// One block of new content with the old bytes around the written part.
     fn edge(
         &self,
         volume: usize,
@@ -568,7 +559,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Writes zeros after the end of the data in its last block.
     fn clear_tail(&mut self, volume: usize, stream: &mut Stream) -> Result<()> {
         let size = u64::from(self.container.block_size);
         let start = stream.size - stream.size % size;
@@ -616,7 +606,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(found.is_some_and(|found| found.count == 1 && found.end() >= block + count))
     }
 
-    /// A new stream that shares all blocks with an old one.
     pub(super) fn share_stream(&mut self, volume: usize, old: &Stream) -> Result<Stream> {
         let id = self.next_id(volume)?;
         self.create_stream(volume, id)?;
@@ -637,7 +626,6 @@ impl<D: DeviceMut> Filesystem<D> {
         }
     }
 
-    /// Gives a file its own stream when another file still uses the same one.
     pub(super) fn own_stream(&mut self, volume: usize, stream: Stream) -> Result<Stream> {
         let at = key(stream.id, RecordKey::STREAM);
         let count = self.find(&self.records(volume)?, &at)?;

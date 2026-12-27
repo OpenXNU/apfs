@@ -7,7 +7,6 @@ pub(crate) const UNIT: usize = 512;
 const CELL: usize = 16;
 const CELLS: usize = UNIT / CELL;
 
-/// The number that a block starts with when its place is the tweak.
 pub(crate) fn first_unit(block: u64, block_size: u32) -> u64 {
     block.wrapping_mul(u64::from(block_size) / UNIT as u64)
 }
@@ -18,7 +17,6 @@ enum Direction {
     Decrypt,
 }
 
-/// AES-128 in XTS mode over units of 512 bytes.
 pub(crate) struct Xts {
     data: Aes128,
     tweak: Aes128,
@@ -32,7 +30,6 @@ impl Xts {
         }
     }
 
-    /// `unit` is the number of the first unit.
     pub fn encrypt(&self, unit: u64, data: &mut [u8]) -> Result<()> {
         self.apply(unit, data, Direction::Encrypt)
     }
@@ -78,7 +75,6 @@ fn mask(cells: &mut [[u8; CELL]], tweaks: &[u128; CELLS]) {
 mod tests {
     use super::*;
 
-    /// Vector 4 of IEEE 1619-2007, checked with OpenSSL.
     #[test]
     fn matches_the_standard() {
         let key = |hex: u128| hex.to_be_bytes();

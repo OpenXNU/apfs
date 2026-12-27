@@ -239,7 +239,6 @@ transfer(struct media_device *disk, uint64_t offset, void *buf, size_t len, bool
 		target->release();
 		return status == kIOReturnSuccess ? 0 : EIO;
 	}
-	/* Written data can be in pages that are being cleaned, which cannot be prepared again. */
 	IOBufferMemoryDescriptor *data = IOBufferMemoryDescriptor::withCapacity(size,
 	    write ? kIODirectionOut : kIODirectionIn);
 	if (data == NULL) {
@@ -278,7 +277,6 @@ cached(struct media_device *disk, uint64_t offset)
 	return NULL;
 }
 
-/* The longest unused place that no other thread is filling. */
 static struct cached_chunk *
 free_place(struct media_device *disk, uint64_t offset)
 {
@@ -334,7 +332,6 @@ make_cache(struct media_device *disk)
 	}
 }
 
-/* Keeps what surrounds small reads, which are mostly nodes of the trees. */
 static int
 read_media(struct apfs_device *device, uint64_t offset, void *buf, size_t len)
 {
@@ -382,7 +379,6 @@ read_media(struct apfs_device *device, uint64_t offset, void *buf, size_t len)
 	return 0;
 }
 
-/* Nothing reads at the same time, so the chunks need no locks. */
 static int
 write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t len)
 {
@@ -591,7 +587,6 @@ AppleAPFSContainer::publish(uint32_t index)
 	return ok;
 }
 
-/* Volumes share one open of the container, which this object keeps for itself. */
 bool
 AppleAPFSContainer::handleOpen(IOService *client, IOOptionBits, void *)
 {
@@ -850,7 +845,6 @@ AppleAPFSContainer::name(uint32_t index, char *name, size_t size)
 	return found;
 }
 
-/* Programs hand over the number of a credential context rather than the password itself. */
 static void
 resolve_secret(char *secret, uint64_t *len)
 {
@@ -869,7 +863,6 @@ resolve_secret(char *secret, uint64_t *len)
 	manager->release();
 }
 
-/* Copies from the calling program. */
 static int
 copy_secret(uint64_t from, uint64_t *len, char **out)
 {

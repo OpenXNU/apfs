@@ -83,8 +83,6 @@ impl<D: Device> Container<D> {
     }
 
     pub(crate) fn latest_superblock(&self) -> Result<Vec<u8>> {
-        // A power loss can leave this copy half written. It is only needed for the place of the
-        // checkpoints, which never changes and which the checkpoint has to confirm.
         let first = self.read_block(0)?;
         let blocks = u32_at(&first, 104)?;
         let base = u64_at(&first, 112)?;
@@ -117,7 +115,6 @@ impl<D: Device> Container<D> {
         Volume::load(self, found.block, self.xid, None, self.keys.get(&oid))
     }
 
-    /// Makes an encrypted volume readable with a user's password or the recovery key.
     pub fn unlock(&mut self, index: usize, secret: &[u8]) -> Result<()> {
         let volume = self.volume(index)?;
         if !volume.is_encrypted() {

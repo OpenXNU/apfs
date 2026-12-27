@@ -112,7 +112,6 @@ const _: () = {
     shared::<Inode>();
 };
 
-/// A volume, or one of its snapshots when `snapshot` is not zero.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Target {
@@ -293,7 +292,6 @@ pub unsafe extern "C" fn apfs_close(fs: *mut Fs) -> c_int {
     status(fs.close().map_err(errno))
 }
 
-/// Writes all changes. With `clean` the container also looks unmounted.
 #[unsafe(no_mangle)]
 pub extern "C" fn apfs_commit(fs: &mut Fs, clean: bool) -> c_int {
     let result = if clean { fs.close() } else { fs.commit() };
@@ -315,7 +313,6 @@ pub extern "C" fn apfs_volume_count(fs: &Fs) -> u32 {
     fs.container().volume_count() as u32
 }
 
-/// The system volume, or else the first one.
 #[unsafe(no_mangle)]
 pub extern "C" fn apfs_default_volume(fs: &Fs) -> u32 {
     let is_system = |index: &usize| {
@@ -405,7 +402,6 @@ pub unsafe extern "C" fn apfs_set_secret(
     )
 }
 
-/// The caller decides who may do this.
 #[unsafe(no_mangle)]
 pub extern "C" fn apfs_remove_secret(fs: &mut Fs, index: u32, user: &[u8; 16], now: u64) -> c_int {
     status(
@@ -414,8 +410,6 @@ pub extern "C" fn apfs_remove_secret(fs: &mut Fs, index: u32, user: &[u8; 16], n
     )
 }
 
-/// Calls back with the 16 bytes of every user that can open the volume.
-///
 /// # Safety
 /// `context` has to be what the callback expects.
 #[unsafe(no_mangle)]
@@ -500,9 +494,6 @@ pub unsafe extern "C" fn apfs_set_secret_hint(
     }))
 }
 
-/// Adds a volume with the name, role, numbers and case rule in `info`, and sets its index.
-/// With a secret the volume is encrypted, and its own number stands for the first user.
-///
 /// # Safety
 /// `secret` must be readable for `len` bytes.
 #[unsafe(no_mangle)]
@@ -700,7 +691,6 @@ pub unsafe extern "C" fn apfs_xattrs(
     status(list())
 }
 
-/// The attributes of a new file, or the ones to change where `set` has the bit.
 #[repr(C)]
 pub struct Changes {
     created: u64,
@@ -724,7 +714,6 @@ const SET_FLAGS: u16 = 0x20;
 const SET_MODE: u16 = 0x40;
 const SET_PROTECTION: u16 = 0x80;
 
-/// A name in a directory.
 #[repr(C)]
 pub struct Place {
     directory: u64,
@@ -773,7 +762,6 @@ pub unsafe extern "C" fn apfs_create(
     status(make().map(|made| unsafe { *id = made }))
 }
 
-/// Removes a name. A file without other names stays until `apfs_reclaim`.
 #[unsafe(no_mangle)]
 pub extern "C" fn apfs_remove(fs: &mut Fs, target: &Target, place: &Place, now: u64) -> c_int {
     let mut remove = || {
@@ -932,8 +920,6 @@ pub extern "C" fn apfs_set_attributes(
     status(target.change().and_then(set))
 }
 
-/// Sets an extended attribute, or removes it when `data` is null.
-///
 /// # Safety
 /// `name` and `data` must be readable for their lengths.
 #[unsafe(no_mangle)]
@@ -959,8 +945,6 @@ pub unsafe extern "C" fn apfs_set_xattr(
     status(set())
 }
 
-/// Writes a part of an attribute and keeps the rest.
-///
 /// # Safety
 /// `name` and `data` must be readable for their lengths.
 #[unsafe(no_mangle)]

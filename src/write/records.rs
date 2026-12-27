@@ -125,7 +125,6 @@ impl Fields {
     }
 }
 
-/// Size and block count of a file or of a large extended attribute.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Stream {
     pub id: u64,
@@ -259,7 +258,6 @@ impl InodeRecord {
         self.set(Self::INTERNAL, if on { old | flag } else { old & !flag })
     }
 
-    /// Clears everything that marks the file as compressed.
     pub fn set_plain(&mut self) -> Result<()> {
         let flags = self.get32(Self::FLAGS)?;
         self.set32(Self::FLAGS, flags & !COMPRESSED)?;

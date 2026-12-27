@@ -27,7 +27,6 @@ impl Order {
         if self == Self::Pairs {
             return Ok((head.0, u64_at(left, 8)?).cmp(&(head.1, u64_at(right, 8)?)));
         }
-        // The kind sits above the number, which has to be compared first.
 
         let order = (head.0 << 4).cmp(&(head.1 << 4)).then(head.0.cmp(&head.1));
         if order != Ordering::Equal {
@@ -89,7 +88,6 @@ impl Layout {
         used + table <= self.area() && (!self.fixed() || records.len() * 4 <= table)
     }
 
-    /// Number of leading records for the next node when they do not all fit in one.
     pub fn split(&self, records: &[Record<'_>], appended: bool) -> Result<usize> {
         let head = |count: usize| records.get(..count).unwrap_or_default();
         let size = |(key, val): &Record<'_>| key.len() + val.len() + 8;
@@ -116,7 +114,6 @@ impl Layout {
         Ok(count)
     }
 
-    /// Everything but the object header and the tree information of a root.
     pub fn encode(&self, records: &[Record<'_>]) -> Result<Vec<u8>> {
         const FULL: Error = Error::Corrupt("tree node overflow");
         let mut data = zeroed(self.block)?;
@@ -170,7 +167,6 @@ pub(super) struct Change {
     pub longest_val: u32,
 }
 
-/// Copies the tree information of the old root and applies the change.
 pub(super) fn put_info(data: &mut [u8], old: &[u8], change: &Change) -> Result<()> {
     let at = data.len().saturating_sub(INFO);
     let info = old

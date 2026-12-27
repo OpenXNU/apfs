@@ -224,7 +224,6 @@ impl<'c, D> Volume<'c, D> {
         self.key.filter(|_| self.is_encrypted())
     }
 
-    /// Whether the volume can be used, except that it may still need a password.
     pub(crate) fn check_features(&self) -> Result<()> {
         if self.incompatible & !KNOWN != 0 {
             return Err(Error::Unsupported("volume features"));
@@ -298,7 +297,6 @@ impl<'c, D> Volume<'c, D> {
         self.directory_count
     }
 
-    /// The transaction of the snapshot that a system starts from, or zero.
     pub fn root_snapshot(&self) -> u64 {
         self.root_snapshot
     }

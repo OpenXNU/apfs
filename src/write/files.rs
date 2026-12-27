@@ -35,7 +35,6 @@ pub(super) const HAS_RESOURCE_FORK: u64 = 0x4000;
 pub(super) const NO_RESOURCE_FORK: u64 = 0x8000;
 
 pub struct NewFile<'a> {
-    /// Permissions and the file type.
     pub mode: u16,
     pub uid: u32,
     pub gid: u32,
@@ -43,7 +42,6 @@ pub struct NewFile<'a> {
     pub link: Option<&'a str>,
 }
 
-/// Values to change, everything else stays as it is.
 #[derive(Default)]
 pub struct Attributes {
     pub mode: Option<u16>,
@@ -175,7 +173,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Removes a name. With `keep` a file without other names stays readable until `reclaim`.
     pub fn remove(
         &mut self,
         volume: usize,
@@ -252,7 +249,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(id)
     }
 
-    /// Removes a directory with everything in it.
     pub fn remove_tree(
         &mut self,
         volume: usize,
@@ -279,7 +275,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Deletes a file whose last name was removed with `keep`.
     pub fn reclaim(&mut self, volume: usize, id: u64, now: u64) -> Result<()> {
         self.begin(volume, now, 0)?;
         let entry = self.volume(volume)?.lookup(PRIVATE_DIR, &dead_name(id))?;
@@ -287,7 +282,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Deletes files that were removed but still open when the container was last used.
     pub fn reclaim_all(&mut self, volume: usize, now: u64) -> Result<usize> {
         let mut dead = Vec::new();
         for entry in self.volume(volume)?.read_dir(PRIVATE_DIR)? {
@@ -380,8 +374,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Renames, and with `replace` first removes what has the new name, keeping its data
-    /// until `reclaim`. Returns the inode that was replaced.
     pub fn rename(
         &mut self,
         volume: usize,
@@ -422,7 +414,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Two entries trade places in one transaction.
     pub fn exchange(
         &mut self,
         volume: usize,
@@ -479,7 +470,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Writes an entry at its new place and tells its inode about it.
     fn place_entry(
         &mut self,
         volume: usize,
@@ -516,7 +506,6 @@ impl<D: DeviceMut> Filesystem<D> {
     ) -> Result<()> {
         self.begin(volume, now, 0)?;
         let mut inode = self.inode_record(volume, id)?;
-        // The flag is only for files that already have a compression header.
         let flags = match new.flags {
             Some(flags) if flags & COMPRESSED != 0 => {
                 match self.volume(volume)?.xattr_source(id, HEADER_XATTR) {
@@ -591,8 +580,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Creates a file that shares its data blocks with another one, or copies a symbolic link.
-    /// Of a directory only an empty copy is made. Access lists are not copied.
     pub fn clone_file(
         &mut self,
         volume: usize,
@@ -652,7 +639,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Stores a compressed file as plain data, which it has to be before it can change.
     fn decompress(&mut self, volume: usize, inode: &mut InodeRecord) -> Result<()> {
         const STEP: u64 = 1 << 20;
         if inode.get32(InodeRecord::FLAGS)? & COMPRESSED == 0 {
@@ -708,7 +694,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Frees the whole blocks between two offsets of a file. They read as zeros from then on.
     pub fn punch_hole(
         &mut self,
         volume: usize,
@@ -748,7 +733,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Writes a part of an attribute and keeps the rest, which matters for resource forks.
     pub fn write_xattr(
         &mut self,
         volume: usize,

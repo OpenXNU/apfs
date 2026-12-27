@@ -11,7 +11,6 @@ use crate::{DeviceMut, Error, Result};
 
 const SLOTS: usize = 184;
 
-/// Sorts the runs and joins neighbors.
 fn join(mut runs: Vec<Run>) -> Result<Vec<Run>> {
     runs.sort_unstable();
     let mut joined: Vec<Run> = Vec::new();
@@ -28,8 +27,6 @@ fn join(mut runs: Vec<Run>) -> Result<Vec<Run>> {
 }
 
 impl<D: DeviceMut> Filesystem<D> {
-    /// Removes a volume with its snapshots, which works without its password too.
-    /// The other volumes keep their indexes until the container is opened again.
     pub fn delete_volume(&mut self, volume: usize, now: u64) -> Result<()> {
         self.commit()?;
         self.begin_container(now, 16)?;
@@ -81,7 +78,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.free(Owner::Container, (old.block, 1))
     }
 
-    /// What the volume counts as its own, and the superblocks of its snapshots.
     fn volume_blocks(&self, volume: usize) -> Result<(Vec<Run>, Vec<Run>)> {
         let owner = Owner::Volume(volume);
         let mut own = Vec::new();

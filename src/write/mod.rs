@@ -26,14 +26,12 @@ const RESERVED_BLOCKS: u64 = 64;
 const MAX_DIRTY_BLOCKS: usize = 4096;
 const WRITER: &[u8] = b"OpenXNU apfs 0.1";
 
-/// Object maps belong to the container or to one of its volumes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Container,
     Volume(usize),
 }
 
-/// The number of a deleted volume is 0.
 struct VolumeState {
     oid: u64,
     data: Vec<u8>,
@@ -43,7 +41,6 @@ struct VolumeState {
 
 const MAX_VOLUME_NAME: usize = 255;
 
-/// A container opened for writing. Changes become permanent with `commit`.
 pub struct Filesystem<D> {
     container: Container<Overlay<D>>,
     superblock: Vec<u8>,
@@ -55,7 +52,6 @@ pub struct Filesystem<D> {
     now: u64,
     dirty: bool,
     failure: Option<Error>,
-    /// Old keybags, which have to be gone from the disk after the next commit.
     stale: Vec<Run>,
 }
 
@@ -125,7 +121,6 @@ impl<D: DeviceMut> Filesystem<D> {
         )
     }
 
-    /// The key for new blocks of file records and file data.
     fn key(&self, owner: Owner) -> Result<Option<&Xts>> {
         match owner {
             Owner::Container => Ok(None),
@@ -133,7 +128,6 @@ impl<D: DeviceMut> Filesystem<D> {
         }
     }
 
-    /// Why the container cannot be changed, if it cannot.
     pub fn read_only(&self) -> Option<Error> {
         self.read_only
     }
@@ -154,7 +148,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.dirty
     }
 
-    /// The caller should commit when many changes are waiting.
     pub fn is_full(&self) -> bool {
         self.space.is_crowded() || self.container.device.dirty_blocks() > MAX_DIRTY_BLOCKS
     }
@@ -181,7 +174,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.begin_container(now, blocks)
     }
 
-    /// Runs one change. A failure in the middle makes the uncommitted state unusable.
     fn run<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.dirty = true;
         let result = change(self);
@@ -276,7 +268,6 @@ impl<D: DeviceMut> Filesystem<D> {
         put_u64(data, 128, map_block)?;
         put_u64(data, 256, now)?;
         if u64_at(data, 312)? != xid {
-            // The clone flags stay valid only if they were valid after the last change.
             let clones = u64_at(data, 992)?;
             if clones != 0 && clones == u64_at(data, 360)? {
                 put_u64(data, 992, xid)?;
@@ -345,7 +336,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Commits and copies the superblock to the start of the container.
     pub fn close(&mut self) -> Result<()> {
         if self.read_only.is_some() {
             return Ok(());

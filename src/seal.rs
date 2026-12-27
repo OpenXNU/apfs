@@ -21,7 +21,6 @@ pub(crate) fn hash(data: &[u8]) -> Hash {
 pub struct SealReport {
     pub nodes: u64,
     pub segments: u64,
-    /// Inodes whose data does not match, in ascending order.
     pub damaged: Vec<u64>,
 }
 
@@ -68,7 +67,6 @@ impl<D: Device> Volume<'_, D> {
         array_at(&data, u32_at(&data, 44)? as usize)
     }
 
-    /// Checks every tree node and all file data against the seal.
     pub fn check_seal(&self) -> Result<SealReport> {
         let mut report = SealReport::default();
         let mut segments = 0;

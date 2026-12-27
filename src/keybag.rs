@@ -25,14 +25,11 @@ const VOLUME_KEY: u16 = 2;
 const UNLOCK_RECORDS: u16 = 3;
 const HINT: u16 = 4;
 
-/// Fills a buffer with random bytes that are good enough for keys.
 pub type Random = fn(&mut [u8]);
 
-/// The user of the recovery key.
 pub const RECOVERY_USER: [u8; 16] = 0xebc6_c064_0000_11aa_aa11_0030_6543_ecac_u128.to_be_bytes();
 
 const ROUNDS: u32 = 200_000;
-/// What the checksum of a wrapped key starts with.
 const MAC_PREFIX: [u8; 6] = [0x01, 0x16, 0x20, 0x17, 0x15, 0x05];
 const VOLUME_KEY_FLAGS: [u8; 8] = [0, 0, 0, 0, 1, 0, 0xa9, 0xab];
 const UNLOCK_FLAGS: [u8; 8] = [0, 0, 0, 0, 2, 0, 0xa9, 0xab];
@@ -40,7 +37,6 @@ const UNLOCK_FLAGS: [u8; 8] = [0, 0, 0, 0, 2, 0, 0xa9, 0xab];
 const BAD: Error = Error::Corrupt("keybag");
 const NO_KEY: Error = Error::Unsupported("volume without a stored key");
 
-/// The attributes inside a wrapped key, in the encoding of ASN.1.
 mod tag {
     pub const RECORD: u8 = 0x30;
     pub const KEY: u8 = 0xa3;
@@ -119,7 +115,6 @@ impl Keybag {
         HEADER + self.entries.iter().map(entry).sum::<usize>()
     }
 
-    /// Keybags of more than one block are read, but never made.
     pub fn check_size(&self, block_size: u32) -> Result<()> {
         if self.len() > block_size as usize {
             return Err(Error::NoSpace);
@@ -127,7 +122,6 @@ impl Keybag {
         Ok(())
     }
 
-    /// The encrypted form for a place on the disk.
     pub fn encode(&self, block: u64, block_size: u32, xid: u64) -> Result<Vec<u8>> {
         self.check_size(block_size)?;
         let mut data = zeroed(block_size as usize)?;
@@ -204,7 +198,6 @@ impl Keybag {
         Ok(())
     }
 
-    /// Where the keybag of a volume is.
     pub fn volume_bag(&self, volume: &[u8; 16]) -> Result<(u64, u64)> {
         let place = self.find(UNLOCK_RECORDS, volume).ok_or(NO_KEY)?;
         Ok((u64_at(place, 0)?, u64_at(place, 8)?))
@@ -235,7 +228,6 @@ impl Keybag {
         Ok(())
     }
 
-    /// Adds a user, or replaces what the user knows.
     pub fn set_user(
         &mut self,
         user: [u8; 16],
@@ -253,7 +245,6 @@ impl Keybag {
         Ok(())
     }
 
-    /// The key that a secret opens, for one user or for any, and whose secret it is.
     pub fn open(&self, user: Option<&[u8; 16]>, secret: &[u8]) -> Result<([u8; 16], Unwrapped)> {
         let mut skipped = None;
         for entry in &self.entries {
@@ -289,7 +280,6 @@ fn wrap(
     salt: Option<&[u8; 16]>,
     random: Random,
 ) -> Result<Vec<u8>> {
-    // Shorter keys leave the rest of the space empty.
     let mut wrapped = [0; 40];
     let done = match (key, wrapping) {
         (Unwrapped::Long(key), Unwrapped::Long(wrapping)) => {
@@ -371,7 +361,6 @@ fn field(mut data: &[u8], want: u8) -> Result<&[u8]> {
 
 pub(crate) type Key = Zeroizing<[u8; 32]>;
 
-/// Volumes converted from Core Storage keep its shorter keys.
 pub(crate) enum Unwrapped {
     Long(Key),
     Short(Zeroizing<[u8; 16]>),
@@ -393,7 +382,6 @@ impl<'a> WrappedKey<'a> {
         })
     }
 
-    /// Nothing if `key` is not the right one.
     fn unwrap(&self, key: &[u8]) -> Result<Option<Unwrapped>> {
         const SIZE: Error = Error::Unsupported("key size");
         if self.short {
@@ -432,7 +420,6 @@ impl Unwrapped {
         }
     }
 
-    /// What a volume with this key and number is encrypted with.
     pub fn cipher(&self, id: &[u8]) -> Result<Xts> {
         match self {
             Self::Long(key) => {
@@ -450,7 +437,6 @@ impl Unwrapped {
     }
 }
 
-/// Finds the key of a volume with a user's password or the recovery key.
 pub(crate) fn unlock<D: Device>(
     container: &Container<D>,
     volume: &[u8; 16],

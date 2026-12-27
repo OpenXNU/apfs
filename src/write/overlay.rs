@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 
 use crate::{Device, DeviceMut, ReadError, Result};
 
-/// Keeps changed blocks in memory until the transaction is committed.
 pub struct Overlay<D> {
     device: D,
     block_size: u64,

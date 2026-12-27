@@ -1,12 +1,9 @@
 #!/bin/sh
-# CC, SDKROOT and KERNEL_HEADERS name an x86_64 Darwin clang, a macOS SDK and an XNU header install,
-# IOSTORAGE the include directory of IOStorageFamily.
 set -e
 cd "$(dirname "$0")"
 target=target/x86_64-xnu/release
 bundle=target/apfs.kext/Contents
 framework=$KERNEL_HEADERS/System/Library/Frameworks/Kernel.framework
-# The kernel does not save vector registers for us.
 [ -n "$SKIP_RUST" ] || RUSTFLAGS='--cfg aes_backend="soft" --cfg sha2_backend="soft"' \
 	MACOSX_DEPLOYMENT_TARGET=11.0 cargo "+${RUST_NIGHTLY:-nightly}" build --release \
 	-Z build-std=core,alloc -Z json-target-spec --target x86_64-xnu.json

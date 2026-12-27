@@ -9,13 +9,11 @@ use crate::{DeviceMut, Error, ROOT_INODE, Random, Result};
 
 const PRIVATE_DIR: u64 = 3;
 const FIRST_FREE_ID: u64 = 16;
-/// Where the system volume of a group starts numbering its files.
 const SYSTEM_IDS: u64 = 0x0800_0000_0000_0000;
 const ROLE_SYSTEM: u16 = 1;
 const TREE: u32 = ObjectType::TreeRoot as u32;
 const HARDLINK_MAP: u64 = 0x2;
 const VOLUME_GROUP: u64 = 0x10;
-/// One user of software encryption, format 5, protection class 3, key revision 1.
 const SOFTWARE_STATE: [u8; 24] = [
     1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0,
 ];
@@ -26,19 +24,16 @@ pub struct NewVolume<'a> {
     pub uuid: [u8; 16],
     pub group: [u8; 16],
     pub case_sensitive: bool,
-    /// Makes the volume encrypted.
     pub secret: Option<NewSecret<'a>>,
 }
 
 pub struct NewSecret<'a> {
     pub secret: &'a [u8],
-    /// The volume's own number stands for the first user.
     pub user: [u8; 16],
     pub random: Random,
 }
 
 impl<D: DeviceMut> Filesystem<D> {
-    /// Adds a volume and returns its index.
     pub fn create_volume(&mut self, new: &NewVolume<'_>, now: u64) -> Result<usize> {
         self.begin_container(now, 16)?;
         if new.name.is_empty() || new.name.len() > MAX_VOLUME_NAME || new.name.contains('\0') {

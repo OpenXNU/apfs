@@ -25,7 +25,6 @@ impl From<WriteError> for Error {
     }
 }
 
-/// `flush` returns after every earlier write has reached stable storage.
 pub trait DeviceMut: Device {
     fn write_at(&self, offset: u64, data: &[u8]) -> core::result::Result<(), WriteError>;
     fn flush(&self) -> core::result::Result<(), WriteError>;
@@ -118,7 +117,6 @@ pub(crate) fn put_u64(data: &mut [u8], at: usize, value: u64) -> Result<()> {
     put(data, at, value.to_le_bytes())
 }
 
-/// Fills in the header of an object and its checksum.
 pub(crate) fn finish(data: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u32) -> Result<()> {
     put_u64(data, 8, oid)?;
     put_u64(data, 16, xid)?;
@@ -130,7 +128,6 @@ pub(crate) fn finish(data: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u3
 
 fn checksum(body: &[u8]) -> u64 {
     const MOD: u64 = 0xffff_ffff;
-    // The sums of 64 KiB, the largest block, stay below 2^60.
     let (lo, hi) = body.chunks(1 << 16).fold((0, 0), |(lo, hi), part| {
         let (lo, hi) = part
             .as_chunks::<4>()

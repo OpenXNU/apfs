@@ -29,7 +29,6 @@ fn fresh_key(random: Random) -> Unwrapped {
     Unwrapped::Long(key)
 }
 
-/// The unit tests make volumes that look like those from Core Storage.
 #[cfg(test)]
 fn fresh_key(random: Random) -> Unwrapped {
     let mut key = zeroize::Zeroizing::new([0; 16]);
@@ -38,7 +37,6 @@ fn fresh_key(random: Random) -> Unwrapped {
 }
 
 impl<D: DeviceMut> Filesystem<D> {
-    /// Makes an encrypted volume usable with a user's password or the recovery key.
     pub fn unlock(&mut self, volume: usize, user: Option<&[u8; 16]>, secret: &[u8]) -> Result<()> {
         let view = self.volume(volume)?;
         if !view.is_encrypted() {
@@ -51,7 +49,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Forgets the key of an encrypted volume.
     pub fn lock(&mut self, volume: usize) -> Result<()> {
         if self.dirty {
             self.commit()?;
@@ -61,7 +58,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Whose secret it is. Nothing is unlocked.
     pub fn check_secret(
         &self,
         volume: usize,
@@ -75,7 +71,6 @@ impl<D: DeviceMut> Filesystem<D> {
             .map(|(user, _)| user)
     }
 
-    /// The users that can open the volume.
     pub fn secret_users(&self, volume: usize) -> Result<Vec<[u8; 16]>> {
         Ok(self.volume_bag(volume)?.users())
     }
@@ -84,13 +79,11 @@ impl<D: DeviceMut> Filesystem<D> {
         self.volume_bag(volume)?.hint(user)
     }
 
-    /// The volume key as it is kept for a user, wrapped with the user's secret.
     pub fn secret_record(&self, volume: usize, user: &[u8; 16]) -> Result<Vec<u8>> {
         let bag = self.volume_bag(volume)?;
         bag.record(user).map(<[u8]>::to_vec).ok_or(Error::NotFound)
     }
 
-    /// Gives a user a secret in place of the old one, which `known` has to allow.
     pub fn set_secret(
         &mut self,
         volume: usize,
@@ -105,7 +98,6 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    /// Without a known secret the caller has to decide who may do this.
     pub fn remove_secret(
         &mut self,
         volume: usize,
@@ -154,7 +146,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Keybag::load(&self.container, place, view.uuid(), VOLUME_BAG)
     }
 
-    /// Changes the users of a volume and commits, so that an old password stops to work at once.
     fn edit_bag(
         &mut self,
         volume: usize,
@@ -199,7 +190,6 @@ impl<D: DeviceMut> Filesystem<D> {
         Ok(())
     }
 
-    /// Without its keys nobody can read what is left of an encrypted volume.
     pub(super) fn drop_key(&mut self, uuid: &[u8; 16]) -> Result<()> {
         let mut root = self.container_bag()?;
         if let Ok(place) = root.volume_bag(uuid) {
@@ -242,7 +232,6 @@ impl<D: DeviceMut> Filesystem<D> {
         self.free(Owner::Container, old)
     }
 
-    /// An old password could still open the volume with an old keybag.
     pub(super) fn wipe_stale(&mut self) -> Result<()> {
         if self.stale.is_empty() {
             return Ok(());
@@ -294,7 +283,6 @@ mod tests {
         }
     }
 
-    /// `FSAPFSINFO` is a reader that others wrote.
     #[test]
     #[ignore = "needs MKAPFS and FSAPFSINFO"]
     fn volumes_with_short_keys_work() {

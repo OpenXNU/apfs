@@ -596,7 +596,6 @@ impl DeviceMut for Logged<'_> {
     }
 }
 
-/// Everything before a flush is on the disk, and any sectors of what came after it may be.
 #[test]
 #[ignore = "needs MKAPFS and APFSCK"]
 fn survives_power_loss() {
@@ -671,7 +670,6 @@ fn survives_power_loss() {
 
 const SECTOR: usize = 512;
 
-/// A disk with some sectors changed.
 struct Torn<'a> {
     base: &'a [u8],
     sectors: RefCell<BTreeMap<usize, [u8; SECTOR]>>,
@@ -709,7 +707,6 @@ impl DeviceMut for &Torn<'_> {
 }
 
 impl Torn<'_> {
-    /// Runs the check on `file`, which holds the unchanged disk before and after.
     fn check(&self, file: &fs::File, path: &Path) -> String {
         let sectors = self.sectors.borrow();
         for (number, sector) in &*sectors {
@@ -1015,7 +1012,6 @@ fn is_node(block: &[u8], subtype: u8) -> bool {
     matches!(block[24], 2 | 3) && block[28] == subtype && word(block, 0) == checksum(block)
 }
 
-/// Where the keys and values of a node are.
 fn node_records(node: &[u8]) -> Vec<(usize, usize)> {
     let flags = half(node, 32);
     let table = 56 + half(node, 40);
@@ -1037,7 +1033,6 @@ fn node_records(node: &[u8]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// The volume key of the test image, found with another program.
 const TEST_KEY: [u8; 32] = [
     0xce, 0x58, 0x7f, 0xcc, 0x04, 0x60, 0x32, 0xbc, 0xd7, 0x33, 0x6a, 0x84, 0x46, 0x60, 0x8f, 0xa8,
     0x6b, 0xe4, 0xa5, 0x6f, 0x08, 0x43, 0x68, 0xd0, 0xbe, 0xaa, 0xa5, 0xf6, 0x74, 0xd2, 0x23, 0x28,
@@ -1064,7 +1059,6 @@ fn put_half(data: &mut [u8], at: usize, value: usize) {
     data[at..at + 2].copy_from_slice(&(value as u16).to_le_bytes());
 }
 
-/// Removes a record with an unaligned key and adds its space to the free lists.
 fn cut_record(node: &mut [u8], index: usize, key_len: usize, val_len: usize) {
     let (key, val) = node_records(node)[index];
     let entry = 56 + half(node, 40) + index * 8;
@@ -1082,7 +1076,6 @@ fn cut_record(node: &mut [u8], index: usize, key_len: usize, val_len: usize) {
     put_half(node, 36, count - 1);
 }
 
-/// Where the stream of an inode is among its extended fields.
 fn stream_field(node: &[u8], fields: usize) -> Option<usize> {
     let count = half(node, fields);
     let mut at = fields + 4 + count * 4;
@@ -1095,7 +1088,6 @@ fn stream_field(node: &[u8], fields: usize) -> Option<usize> {
     None
 }
 
-/// Turns the metadata of the test image into that of an unencrypted volume for the checker.
 fn without_encryption(disk: &RefCell<Vec<u8>>, volume_key: &[u8]) -> RefCell<Vec<u8>> {
     let mut data = disk.borrow().clone();
     let mut nodes = Vec::new();
@@ -1103,7 +1095,6 @@ fn without_encryption(disk: &RefCell<Vec<u8>>, volume_key: &[u8]) -> RefCell<Vec
     let place = word(&data, 1296) as usize;
     let keybag = &mut data[place * 4096..][..4096];
     decrypt_block(&uuid, place, keybag);
-    // The checker only knows the first entry, the place of the volume's keybag.
     assert_eq!(
         (word(keybag, 0), half(keybag, 48 + 16)),
         (checksum(keybag), 3)
@@ -1241,7 +1232,6 @@ fn volumes_can_be_deleted() {
     image.check(&disk, "after the last change");
 }
 
-/// `FRESH_IMAGE` is what `newfs_apfs -C` leaves on an empty disk.
 #[test]
 #[ignore = "needs FRESH_IMAGE and APFSCK"]
 fn first_change_to_a_new_container() {
@@ -1271,7 +1261,6 @@ fn first_change_to_a_new_container() {
     image.check(&disk, "after the first changes");
 }
 
-/// `ENCRYPTED_IMAGE` is the container inside `apfs_encrypted.dmg` of the dfvfs project.
 #[test]
 #[ignore = "needs ENCRYPTED_IMAGE and APFSCK"]
 fn changes_an_encrypted_container() {
@@ -1353,7 +1342,6 @@ fn changes_an_encrypted_container() {
     }
 }
 
-/// Not random at all, so that the test knows the keys.
 fn count_up(buf: &mut [u8]) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     for part in buf.chunks_mut(8) {
@@ -1460,7 +1448,6 @@ fn passwords_can_be_changed() {
     assert!(read_volume(&fs.volume(1).unwrap()) == run.model);
 }
 
-/// `WRITABLE_IMAGE` is a scratch copy of a container made by macOS.
 #[test]
 #[ignore = "needs WRITABLE_IMAGE and APFSCK"]
 fn changes_a_container_made_by_macos() {
@@ -1482,7 +1469,6 @@ fn changes_a_container_made_by_macos() {
         .unwrap();
     let mut fs = Filesystem::open(OnFile(disk)).unwrap();
     let old = fs.container().volume_count();
-    // The checker does not know all kinds of compressed files, and macOS left two oddities.
     for index in 0..old {
         let mut compressed = Vec::new();
         let volume = fs.volume(index).unwrap();
