@@ -346,6 +346,11 @@ pub extern "C" fn apfs_has_changes(fs: &Fs) -> bool {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn apfs_free_blocks(fs: &Fs) -> u64 {
+    fs.free_blocks()
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn apfs_volume_count(fs: &Fs) -> u32 {
     fs.container().volume_count() as u32
 }

@@ -111,6 +111,7 @@ int apfs_open(struct apfs_device *device, bool writable, struct apfs_fs **out);
 int apfs_close(struct apfs_fs *fs);
 int apfs_commit(struct apfs_fs *fs, bool clean);
 bool apfs_has_changes(const struct apfs_fs *fs);
+uint64_t apfs_free_blocks(const struct apfs_fs *fs);
 uint32_t apfs_volume_count(const struct apfs_fs *fs);
 uint32_t apfs_default_volume(const struct apfs_fs *fs);
 void apfs_container_info(const struct apfs_fs *fs, struct apfs_info *info);

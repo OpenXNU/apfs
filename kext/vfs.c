@@ -85,6 +85,7 @@ struct volume {
 	bool writable;
 	uint32_t limits[LIMITS];
 	volatile uint32_t conditions;
+	_Atomic(int64_t) pending_blocks;
 };
 
 struct node {
@@ -293,7 +294,9 @@ refresh(struct node *node)
 	uint64_t pending = node->pending_size;
 	int error = apfs_inode_open(volume->container->fs, &volume->target, node->attributes.id, &node->attributes, &inode);
 	if (error == 0) {
-		if (pending > node->attributes.size) {
+		if (node->attributes.compressed) {
+			node->pending_size = 0;
+		} else if (pending > node->attributes.size) {
 			node->attributes.size = pending;
 		} else if (pending != 0) {
 			node->pending_size = 0;
@@ -957,6 +960,11 @@ op_pageout(struct vnop_pageout_args *ap)
 				error = refresh(node);
 			}
 		}
+		int64_t flushed = (int64_t)((size + PAGE_SIZE - 1) / PAGE_SIZE);
+		int64_t prev = __c11_atomic_fetch_sub(&volume->pending_blocks, flushed, __ATOMIC_RELAXED);
+		if (prev < flushed) {
+			__c11_atomic_store(&volume->pending_blocks, 0, __ATOMIC_RELAXED);
+		}
 		leave(volume, 0);
 		ubc_upl_unmap(ap->a_pl);
 	}
@@ -1087,8 +1095,22 @@ write_buffered(vnode_t vp, uint64_t offset, const void *data, size_t len)
 	} else {
 		ubc_upl_commit_range(upl, 0, span,
 		    UPL_COMMIT_FREE_ON_EMPTY | UPL_COMMIT_SET_DIRTY | UPL_COMMIT_WRITTEN_BY_KERNEL);
+		__c11_atomic_fetch_add(&node->volume->pending_blocks, (int64_t)npages, __ATOMIC_RELAXED);
 	}
 	return error;
+}
+
+static bool
+can_buffer_write(struct volume *volume, size_t len)
+{
+	uint32_t bsz = volume->info.block_size ? volume->info.block_size : PAGE_SIZE;
+	uint64_t need = (len + bsz - 1) / bsz + 16;
+	int64_t pend = __c11_atomic_load(&volume->pending_blocks, __ATOMIC_RELAXED);
+	uint64_t used_pend = pend > 0 ? (uint64_t)pend : 0;
+	const struct apfs_fs *fs = enter_shared(volume);
+	uint64_t free_blks = apfs_free_blocks(fs);
+	leave_shared(volume, 0);
+	return free_blks > used_pend + need + 128;
 }
 
 /* The node lock is held. */
@@ -1144,6 +1166,9 @@ content_changed(vnode_t vp, uint64_t old, bool compressed)
 	struct node *node = vnode_fsnode(vp);
 	uint64_t size = node->attributes.size;
 	if (vnode_isreg(vp) && (size != old || node->attributes.compressed != compressed)) {
+		if (node->attributes.compressed) {
+			node->pending_size = 0;
+		}
 		ubc_setsize(vp, (off_t)size);
 		drop_pages(vp, 0, MAX(size, old));
 	}
@@ -1183,6 +1208,8 @@ commit(struct volume *volume, bool clean)
 	return leave(volume, volume->writable ? apfs_commit(fs, clean) : 0);
 }
 
+static int fs_sync(mount_t mp, int wait, vfs_context_t context);
+
 static int
 op_write(struct vnop_write_args *ap)
 {
@@ -1217,12 +1244,16 @@ op_write(struct vnop_write_args *ap)
 		if (error) {
 			break;
 		}
+		bool want_buf = !node->attributes.compressed && !node->compress_later && !(ap->a_ioflag & (IO_NOCACHE | IO_SYNC));
+		if (want_buf && !can_buffer_write(node->volume, step)) {
+			fs_sync(vnode_mount(vp), MNT_WAIT, ap->a_context);
+			want_buf = can_buffer_write(node->volume, step);
+		}
 		lck_rw_lock_exclusive(node->lock);
 		if (ap->a_ioflag & IO_APPEND) {
 			offset = (off_t)node->attributes.size;
 		}
-		if (!node->attributes.compressed && !(ap->a_ioflag & (IO_NOCACHE | IO_SYNC)) &&
-		    (uint64_t)offset <= node->attributes.size) {
+		if (want_buf && !node->attributes.compressed && (uint64_t)offset <= node->attributes.size) {
 			error = write_buffered(vp, (uint64_t)offset, bounce, step);
 		} else {
 			error = write_file(vp, (uint64_t)offset, bounce, step);
@@ -1777,6 +1808,12 @@ op_rename(struct vnop_rename_args *ap)
 	if (!volume->writable) {
 		return EROFS;
 	}
+	if (replaced && vnode_isreg(ap->a_fvp)) {
+		int ferr = flush_node(ap->a_fvp);
+		if (ferr) {
+			return ferr;
+		}
+	}
 	struct apfs_fs *fs = enter(volume);
 	int error = apfs_rename(fs, &volume->target, &source, &target, apfs_now());
 	if (error == 0) {
@@ -1800,6 +1837,10 @@ op_rename(struct vnop_rename_args *ap)
 	if (replaced) {
 		struct node *old = vnode_fsnode(ap->a_tvp);
 		cache_purge(ap->a_tvp);
+		if (old->orphan && !vnode_isinuse(ap->a_tvp, 0) && vnode_isreg(ap->a_tvp)) {
+			old->pending_size = 0;
+			ubc_setsize(ap->a_tvp, 0);
+		}
 		if (old->orphan || vnode_isdir(ap->a_tvp)) {
 			vnode_recycle(ap->a_tvp);
 		}
@@ -2944,6 +2985,8 @@ mount_role(mount_t mp, const fs_role_mount_args_t *args)
 	return 0;
 }
 
+static int push_vnode(vnode_t vp, void *context);
+
 static int
 point_to_snapshot(mount_t mp, const struct componentname *name, bool revert)
 {
@@ -2984,6 +3027,8 @@ fs_mount(mount_t mp, vnode_t device, user_addr_t data, vfs_context_t context)
 			return start_writing(volume);
 		}
 		if (vfs_isrdonly(mp) && volume->writable) {
+			vnode_iterate(mp, 0, push_vnode, NULL);
+			__c11_atomic_store(&volume->pending_blocks, 0, __ATOMIC_RELAXED);
 			int error = commit(volume, true);
 			volume->writable = false;
 			return error;
@@ -3046,6 +3091,10 @@ static int
 fs_unmount(mount_t mp, int flags, __unused vfs_context_t context)
 {
 	struct volume *volume = vfs_fsprivate(mp);
+	if (volume->writable) {
+		vnode_iterate(mp, 0, push_vnode, NULL);
+		__c11_atomic_store(&volume->pending_blocks, 0, __ATOMIC_RELAXED);
+	}
 	withdraw_volume(volume);
 	drop_firmlinks(volume);
 	int error = vflush(mp, NULLVP, (flags & MNT_FORCE) ? FORCECLOSE : 0);
@@ -3161,6 +3210,7 @@ fs_sync(mount_t mp, __unused int wait, __unused vfs_context_t context)
 		return 0;
 	}
 	vnode_iterate(mp, 0, push_vnode, NULL);
+	__c11_atomic_store(&volume->pending_blocks, 0, __ATOMIC_RELAXED);
 	int error = commit(volume, false);
 	if (error == 0 && update_info(volume) == 0) {
 		check_space(volume);
