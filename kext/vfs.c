@@ -1692,16 +1692,29 @@ remove_name(vnode_t dvp, vnode_t vp, struct componentname *name)
 	if (!volume->writable) {
 		return EROFS;
 	}
+	bool keep = !vnode_isdir(vp) && vnode_isinuse(vp, 0);
+	if (!keep && vnode_isreg(vp) && node->attributes.links <= 1) {
+		node->pending_size = 0;
+		ubc_setsize(vp, 0);
+	}
 	struct apfs_fs *fs = enter(volume);
-	int error = apfs_remove(fs, &volume->target, &place, apfs_now());
+	int error = apfs_remove(fs, &volume->target, &place, keep, apfs_now());
 	if (error == 0) {
-		note_removed(node);
+		if (keep) {
+			note_removed(node);
+		} else if (!vnode_isdir(vp) && node->attributes.links > 1) {
+			(void)refresh(node);
+		} else {
+			node->orphan = false;
+			node->gone = true;
+			node->attributes.links = 0;
+		}
 		error = refresh(dir);
 	}
 	leave(volume, 0);
 	if (error == 0) {
 		cache_purge(vp);
-		if (node->orphan || vnode_isdir(vp)) {
+		if (node->orphan || node->gone || vnode_isdir(vp)) {
 			vnode_recycle(vp);
 		}
 	}
@@ -2677,7 +2690,7 @@ open_device(struct volume *volume, vfs_context_t context)
 	if (error) {
 		return error;
 	}
-	volume->disk = (struct apfs_device){ read_device, write_nothing, flush_nothing };
+	volume->disk = (struct apfs_device){ read_device, write_nothing, flush_nothing, NULL };
 	volume->own.lock = lck_rw_alloc_init(lock_group, LCK_ATTR_NULL);
 	error = apfs_open(&volume->disk, false, &volume->own.fs);
 	if (error) {

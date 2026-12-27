@@ -379,11 +379,29 @@ read_media(struct apfs_device *device, uint64_t offset, void *buf, size_t len)
 	return 0;
 }
 
-static int
-write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t len)
+struct write_batch {
+	IOLock *lock;
+	size_t remaining;
+	IOReturn status;
+};
+
+static void
+write_batch_done(void *target, __unused void *parameter, IOReturn status, __unused UInt64 actual)
 {
-	struct media_device *disk = (struct media_device *)device;
-	int error = transfer(disk, offset, (void *)buf, len, true);
+	struct write_batch *batch = (struct write_batch *)target;
+	IOLockLock(batch->lock);
+	if (status != kIOReturnSuccess && batch->status == kIOReturnSuccess) {
+		batch->status = status;
+	}
+	if (--batch->remaining == 0) {
+		IOLockWakeup(batch->lock, batch, true);
+	}
+	IOLockUnlock(batch->lock);
+}
+
+static void
+update_cache_after_write(struct media_device *disk, uint64_t offset, const void *buf, size_t len, int error)
+{
 	uint64_t end = offset + len;
 	for (uint64_t start = offset - offset % CHUNK; disk->cache != NULL && start < end; start += CHUNK) {
 		struct cached_chunk *chunk = cached(disk, start);
@@ -398,6 +416,77 @@ write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t
 		uint64_t from = MAX(offset, start), to = MIN(end, start + CHUNK);
 		memcpy(chunk->data + (from - start), (const char *)buf + (from - offset), to - from);
 	}
+}
+
+static int
+write_media(struct apfs_device *device, uint64_t offset, const void *buf, size_t len)
+{
+	struct media_device *disk = (struct media_device *)device;
+	int error = transfer(disk, offset, (void *)buf, len, true);
+	update_cache_after_write(disk, offset, buf, len, error);
+	return error;
+}
+
+#define MAX_WRITE_BATCH 32
+
+static int
+write_many_media(struct apfs_device *device, const struct apfs_write_req *reqs, size_t count)
+{
+	struct media_device *disk = (struct media_device *)device;
+	uint64_t unit = disk->media->getPreferredBlockSize();
+	if (unit == 0) {
+		return EIO;
+	}
+	IOLock *lock = IOLockAlloc();
+	if (lock == NULL) {
+		for (size_t i = 0; i < count; i++) {
+			int err = write_media(device, reqs[i].offset, reqs[i].buf, reqs[i].len);
+			if (err) {
+				return err;
+			}
+		}
+		return 0;
+	}
+	int error = 0;
+	for (size_t base = 0; error == 0 && base < count; base += MAX_WRITE_BATCH) {
+		size_t n = MIN(count - base, (size_t)MAX_WRITE_BATCH);
+		IOBufferMemoryDescriptor *bufs[MAX_WRITE_BATCH] = {};
+		size_t prepared = 0;
+		for (size_t i = 0; i < n; i++) {
+			const struct apfs_write_req *r = &reqs[base + i];
+			if (r->len == 0 || r->offset % unit != 0 || r->len % unit != 0) {
+				error = EINVAL;
+				break;
+			}
+			bufs[i] = IOBufferMemoryDescriptor::withCapacity(r->len, kIODirectionOut);
+			if (bufs[i] == NULL) {
+				error = ENOMEM;
+				break;
+			}
+			memcpy(bufs[i]->getBytesNoCopy(), r->buf, r->len);
+			prepared++;
+		}
+		if (error == 0) {
+			struct write_batch batch = { lock, prepared, kIOReturnSuccess };
+			IOStorageCompletion comp = { &batch, write_batch_done, NULL };
+			for (size_t i = 0; i < prepared; i++) {
+				disk->media->write(disk->client, reqs[base + i].offset, bufs[i], NULL, &comp);
+			}
+			IOLockLock(lock);
+			while (batch.remaining > 0) {
+				IOLockSleep(lock, &batch, THREAD_UNINT);
+			}
+			IOLockUnlock(lock);
+			if (batch.status != kIOReturnSuccess) {
+				error = EIO;
+			}
+		}
+		for (size_t i = 0; i < prepared; i++) {
+			bufs[i]->release();
+			update_cache_after_write(disk, reqs[base + i].offset, reqs[base + i].buf, reqs[base + i].len, error);
+		}
+	}
+	IOLockFree(lock);
 	return error;
 }
 
@@ -412,7 +501,7 @@ flush_media(struct apfs_device *device)
 static int
 read_uuid(IOService *client, IOMedia *media, uint8_t *uuid)
 {
-	struct media_device disk = { { read_media, write_media, flush_media }, client, media, NULL, 0, 0, {} };
+	struct media_device disk = { { read_media, write_media, flush_media, write_many_media }, client, media, NULL, 0, 0, {} };
 	struct apfs_info info;
 	struct apfs_fs *fs;
 	if (!media->open(client, 0, kIOStorageAccessReader)) {
@@ -636,7 +725,7 @@ AppleAPFSContainer::open_container(IOMedia *media)
 	bool writable = media->isWritable();
 	thread_t thread;
 
-	disk.device = { read_media, write_media, flush_media };
+	disk.device = { read_media, write_media, flush_media, write_many_media };
 	disk.client = this;
 	disk.media = media;
 	make_cache(&disk);

@@ -12,10 +12,17 @@ extern "C" {
 struct apfs_fs;
 struct apfs_inode;
 
+struct apfs_write_req {
+	uint64_t offset;
+	const void *buf;
+	size_t len;
+};
+
 struct apfs_device {
 	int (*read)(struct apfs_device *device, uint64_t offset, void *buf, size_t len);
 	int (*write)(struct apfs_device *device, uint64_t offset, const void *buf, size_t len);
 	int (*flush)(struct apfs_device *device);
+	int (*write_many)(struct apfs_device *device, const struct apfs_write_req *reqs, size_t count);
 };
 
 struct apfs_container {
@@ -148,7 +155,7 @@ int apfs_create(struct apfs_fs *fs, const struct apfs_target *target, const stru
 int apfs_clone(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, const struct apfs_place *to,
     uint64_t now, uint64_t *made);
 int apfs_remove_tree(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *place, uint64_t now);
-int apfs_remove(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *place, uint64_t now);
+int apfs_remove(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *place, bool keep, uint64_t now);
 int apfs_reclaim(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t now);
 int apfs_reclaim_all(struct apfs_fs *fs, const struct apfs_target *target, uint64_t now);
 int apfs_rename(struct apfs_fs *fs, const struct apfs_target *target, const struct apfs_place *from,

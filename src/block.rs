@@ -28,6 +28,13 @@ impl From<WriteError> for Error {
 pub trait DeviceMut: Device {
     fn write_at(&self, offset: u64, data: &[u8]) -> core::result::Result<(), WriteError>;
     fn flush(&self) -> core::result::Result<(), WriteError>;
+
+    fn write_runs(&self, runs: &[(u64, &[u8])]) -> core::result::Result<(), WriteError> {
+        for &(offset, data) in runs {
+            self.write_at(offset, data)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

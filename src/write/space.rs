@@ -816,10 +816,9 @@ fn write_objects<D: DeviceMut>(
             ));
         }
         let place = data_base + u64::from(at);
-        container
-            .device
-            .device()
-            .write_at(place * block, &object.data)?;
+        for (k, chunk) in object.data.chunks(block as usize).enumerate() {
+            container.device.put(place + k as u64, chunk.to_vec());
+        }
         at = (at + count) % data_blocks;
         let mut entry = [0; MAPPING_SIZE];
         put_u32(&mut entry, 0, object.kind)?;
@@ -841,7 +840,7 @@ fn write_objects<D: DeviceMut>(
         let place = desc_base + u64::from((desc_first + index) % desc_blocks);
         let kind = PHYSICAL | ObjectType::CheckpointMap as u32;
         finish(&mut map, place, xid, kind, 0)?;
-        container.device.device().write_at(place * block, &map)?;
+        container.device.put(place, map);
     }
     put_u32(nx, 128, (desc_first + maps + 1) % desc_blocks)?;
     put_u32(nx, 132, at)?;

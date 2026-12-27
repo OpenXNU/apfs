@@ -65,10 +65,18 @@ fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 #[repr(C)]
+pub struct RawWriteReq {
+    offset: u64,
+    buf: *const u8,
+    len: usize,
+}
+
+#[repr(C)]
 pub struct RawDevice {
     read: unsafe extern "C" fn(*mut RawDevice, offset: u64, buf: *mut u8, len: usize) -> c_int,
     write: unsafe extern "C" fn(*mut RawDevice, offset: u64, buf: *const u8, len: usize) -> c_int,
     flush: unsafe extern "C" fn(*mut RawDevice) -> c_int,
+    write_many: Option<unsafe extern "C" fn(*mut RawDevice, reqs: *const RawWriteReq, count: usize) -> c_int>,
 }
 
 pub struct Disk(*mut RawDevice);
@@ -95,6 +103,35 @@ impl DeviceMut for Disk {
     fn flush(&self) -> Result<(), WriteError> {
         // SAFETY: the caller keeps the device alive.
         match unsafe { ((*self.0).flush)(self.0) } {
+            0 => Ok(()),
+            _ => Err(WriteError),
+        }
+    }
+
+    fn write_runs(&self, runs: &[(u64, &[u8])]) -> Result<(), WriteError> {
+        if runs.len() <= 1 {
+            for &(offset, data) in runs {
+                self.write_at(offset, data)?;
+            }
+            return Ok(());
+        }
+        // SAFETY: the caller keeps the device alive.
+        let Some(write_many) = (unsafe { (*self.0).write_many }) else {
+            for &(offset, data) in runs {
+                self.write_at(offset, data)?;
+            }
+            return Ok(());
+        };
+        let mut reqs = alloc::vec::Vec::with_capacity(runs.len());
+        for &(offset, data) in runs {
+            reqs.push(RawWriteReq {
+                offset,
+                buf: data.as_ptr(),
+                len: data.len(),
+            });
+        }
+        // SAFETY: reqs and all referenced slices stay alive for the duration of the call.
+        match unsafe { write_many(self.0, reqs.as_ptr(), reqs.len()) } {
             0 => Ok(()),
             _ => Err(WriteError),
         }
@@ -763,14 +800,16 @@ pub unsafe extern "C" fn apfs_create(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn apfs_remove(fs: &mut Fs, target: &Target, place: &Place, now: u64) -> c_int {
+pub extern "C" fn apfs_remove(
+    fs: &mut Fs,
+    target: &Target,
+    place: &Place,
+    keep: bool,
+    now: u64,
+) -> c_int {
     let mut remove = || {
         let (directory, name) = place.get()?;
         let volume = target.change()?;
-        let kind = fs
-            .volume(volume)
-            .and_then(|volume| volume.lookup(directory, name));
-        let keep = kind.map_err(errno)?.kind != apfs::FileKind::Directory;
         let removed = fs.remove(volume, directory, name, keep, now);
         removed.map(|_| ()).map_err(errno)
     };

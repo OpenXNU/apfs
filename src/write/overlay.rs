@@ -41,9 +41,38 @@ impl<D: DeviceMut> Overlay<D> {
     }
 
     pub(super) fn write_back(&mut self) -> Result<()> {
-        for (block, data) in &self.dirty {
-            self.device.write_at(block * self.block_size, data)?;
+        const MAX_RUN_BYTES: usize = 256 * 1024;
+        if self.dirty.is_empty() {
+            return Ok(());
         }
+        let mut coalesced: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut cur_start: u64 = 0;
+        let mut cur_next: u64 = 0;
+        let mut cur_buf: Vec<u8> = Vec::new();
+        for (&block, data) in &self.dirty {
+            if !cur_buf.is_empty()
+                && block == cur_next
+                && cur_buf.len() + data.len() <= MAX_RUN_BYTES
+            {
+                cur_buf.extend_from_slice(data);
+                cur_next += 1;
+            } else {
+                if !cur_buf.is_empty() {
+                    coalesced.push((cur_start * self.block_size, cur_buf));
+                }
+                cur_start = block;
+                cur_next = block + 1;
+                cur_buf = data.clone();
+            }
+        }
+        if !cur_buf.is_empty() {
+            coalesced.push((cur_start * self.block_size, cur_buf));
+        }
+        let slices: Vec<(u64, &[u8])> = coalesced
+            .iter()
+            .map(|(off, buf)| (*off, buf.as_slice()))
+            .collect();
+        self.device.write_runs(&slices)?;
         self.dirty.clear();
         Ok(())
     }
