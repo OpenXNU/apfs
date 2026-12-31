@@ -1632,3 +1632,71 @@ fn finder_info_is_marked() {
     fs.close().unwrap();
     image.check(&disk, "finder info removed");
 }
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn data_written_back_later_keeps_its_time() {
+    const DAY: u64 = 86_400_000_000_000;
+    let (image, disk) = Image::new("times", 64, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "file", &file(0o100_644), NOW).unwrap();
+    let times = |fs: &Filesystem<Disk<'_>>| {
+        let inode = fs.volume(0).unwrap().inode(id).unwrap();
+        (inode.modified, inode.changed)
+    };
+    fs.write_back(0, id, 0, b"new", NOW + DAY, NOW + 2 * DAY)
+        .unwrap();
+    assert_eq!(times(&fs), (NOW + DAY, NOW + DAY));
+    fs.write_back(0, id, 0, b"old", NOW - DAY, NOW + 2 * DAY)
+        .unwrap();
+    assert_eq!(times(&fs), (NOW - DAY, NOW + DAY));
+    fs.close().unwrap();
+    image.check(&disk, "times");
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
+fn holes_take_no_space() {
+    let (image, disk) = Image::new("holes", 64, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "file", &file(0o100_644), NOW).unwrap();
+    fs.write(0, id, 1 << 20, &[1; 4096], NOW).unwrap();
+    let inode = fs.volume(0).unwrap().inode(id).unwrap();
+    assert_eq!((inode.size, inode.allocated), ((1 << 20) + 4096, 4096));
+    fs.close().unwrap();
+    image.check(&disk, "holes");
+}
+
+#[test]
+#[ignore = "needs MKAPFS"]
+fn a_used_container_reads_like_a_fresh_one() {
+    let (_image, disk) = Image::new("reread", 32, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    for round in 0..40_u64 {
+        for index in 0..60_u64 {
+            let name = format!("{:x}", index.wrapping_mul(round + 7) % 97);
+            let data = vec![round as u8; 5000 + index as usize * 100];
+            match fs.create(0, 2, &name, &file(0o100_644), NOW) {
+                Ok(id) => fs.write(0, id, 0, &data, NOW).unwrap(),
+                Err(Error::Exists) => {
+                    fs.remove(0, 2, &name, false, NOW).unwrap();
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        fs.commit().unwrap();
+        let fresh = Filesystem::open(Disk(&disk)).unwrap();
+        let list = |fs: &Filesystem<Disk<'_>>| -> Vec<(String, Vec<u8>)> {
+            let volume = fs.volume(0).unwrap();
+            let entries = volume.read_dir(2).unwrap().map(|entry| {
+                let entry = entry.unwrap();
+                let inode = volume.inode(entry.inode).unwrap();
+                let mut data = vec![0; inode.size as usize];
+                volume.read(&inode, 0, &mut data).unwrap();
+                (entry.name, data)
+            });
+            entries.collect()
+        };
+        assert!(list(&fs) == list(&fresh), "round {round}");
+    }
+}

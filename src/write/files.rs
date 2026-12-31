@@ -569,6 +569,18 @@ impl<D: DeviceMut> Filesystem<D> {
         data: &[u8],
         now: u64,
     ) -> Result<()> {
+        self.write_back(volume, id, offset, data, now, now)
+    }
+
+    pub fn write_back(
+        &mut self,
+        volume: usize,
+        id: u64,
+        offset: u64,
+        data: &[u8],
+        modified: u64,
+        now: u64,
+    ) -> Result<()> {
         let blocks = data.len() as u64 / u64::from(self.container.block_size) + 2;
         self.begin(volume, now, blocks)?;
         let mut inode = self.check_file(volume, id)?;
@@ -576,7 +588,7 @@ impl<D: DeviceMut> Filesystem<D> {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
             fs.write_stream(volume, &mut stream, offset, data)?;
-            fs.put_changed_file(volume, &mut inode, &stream)
+            fs.put_changed_file(volume, &mut inode, &stream, modified)
         })
     }
 
@@ -662,7 +674,7 @@ impl<D: DeviceMut> Filesystem<D> {
             self.drop_xattr(volume, inode.id, name)?;
         }
         inode.set_plain()?;
-        self.put_changed_file(volume, inode, &stream)
+        self.put_changed_file(volume, inode, &stream, self.now)
     }
 
     fn put_changed_file(
@@ -670,6 +682,7 @@ impl<D: DeviceMut> Filesystem<D> {
         volume: usize,
         inode: &mut InodeRecord,
         stream: &Stream,
+        modified: u64,
     ) -> Result<()> {
         inode.set_stream(stream)?;
         if inode.get(InodeRecord::STREAM)? != stream.id {
@@ -678,8 +691,9 @@ impl<D: DeviceMut> Filesystem<D> {
         }
         let generation = inode.get32(InodeRecord::GENERATION)?;
         inode.set32(InodeRecord::GENERATION, generation.wrapping_add(1))?;
-        inode.set(InodeRecord::MODIFIED, self.now)?;
-        inode.set(InodeRecord::CHANGED, self.now)?;
+        inode.set(InodeRecord::MODIFIED, modified)?;
+        let changed = inode.get(InodeRecord::CHANGED)?.max(modified);
+        inode.set(InodeRecord::CHANGED, changed)?;
         self.put_inode(volume, inode)
     }
 
@@ -690,7 +704,7 @@ impl<D: DeviceMut> Filesystem<D> {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
             fs.resize_stream(volume, &mut stream, size)?;
-            fs.put_changed_file(volume, &mut inode, &stream)
+            fs.put_changed_file(volume, &mut inode, &stream, fs.now)
         })
     }
 
@@ -708,7 +722,7 @@ impl<D: DeviceMut> Filesystem<D> {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
             fs.punch_stream(volume, &mut stream, from, to)?;
-            fs.put_changed_file(volume, &mut inode, &stream)
+            fs.put_changed_file(volume, &mut inode, &stream, fs.now)
         })
     }
 

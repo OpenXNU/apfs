@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use unicode_normalization::char::{canonical_combining_class, decompose_canonical};
 
 use crate::block::{array_at, owned_str, terminated, u16_at, u32_at, u64_at, zeroed};
-use crate::compression::{Compressed, HEADER_XATTR};
+use crate::compression::{Compressed, FORK_XATTR, HEADER_XATTR};
 use crate::crypto::{UNIT, first_unit};
 use crate::tree::{Cursor, Key, Space, Tree};
 use crate::volume::RecordKey;
@@ -12,6 +12,7 @@ use crate::{Device, Error, ROOT_INODE, Result, Volume};
 
 const NAME_HASH: u32 = !0x3ff;
 pub(crate) const FIELD_STREAM: u8 = 8;
+pub(crate) const FIELD_SPARSE: u8 = 13;
 pub(crate) const FIELD_DEVICE: u8 = 14;
 const FLAG_COMPRESSED: u32 = 0x20;
 const XATTR_STREAM: u16 = 0x1;
@@ -64,6 +65,7 @@ pub struct Inode {
     pub modified: u64,
     pub changed: u64,
     pub accessed: u64,
+    pub allocated: u64,
     pub(crate) stream: u64,
     pub(crate) compressed: Option<Compressed>,
 }
@@ -72,6 +74,7 @@ impl Inode {
     fn parse(id: u64, val: &[u8]) -> Result<Self> {
         let mode = u16_at(val, 80)?;
         let fields = val.get(92..).ok_or(Error::Corrupt("inode"))?;
+        let number = |kind, at| find_field(fields, kind)?.map_or(Ok(0), |field| u64_at(field, at));
         Ok(Self {
             id,
             parent: u64_at(val, 0)?,
@@ -88,10 +91,8 @@ impl Inode {
             gid: u32_at(val, 76)?,
             mode,
             kind: FileKind::from_bits(mode >> 12)?,
-            size: match find_field(fields, FIELD_STREAM)? {
-                Some(field) => u64_at(field, 0)?,
-                None => 0,
-            },
+            size: number(FIELD_STREAM, 0)?,
+            allocated: number(FIELD_STREAM, 8)?.saturating_sub(number(FIELD_SPARSE, 0)?),
             device: match find_field(fields, FIELD_DEVICE)? {
                 Some(field) => u32_at(field, 0)?,
                 None => 0,
@@ -408,6 +409,7 @@ impl<'c, D: Device> Volume<'c, D> {
                 Ok(header) => {
                     let header = Compressed::parse(&header)?;
                     inode.size = header.size;
+                    inode.allocated = self.fork_size(id)?;
                     inode.compressed = Some(header);
                 }
                 Err(Error::NotFound) => {}
@@ -415,6 +417,16 @@ impl<'c, D: Device> Volume<'c, D> {
             }
         }
         Ok(inode)
+    }
+
+    fn fork_size(&self, id: u64) -> Result<u64> {
+        match self.xattr_source(id, FORK_XATTR) {
+            Ok(XattrData::Stream { size, .. }) => {
+                Ok(size.next_multiple_of(self.container.block_size.into()))
+            }
+            Ok(XattrData::Embedded(_)) | Err(Error::NotFound) => Ok(0),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn read_dir(&self, id: u64) -> Result<ReadDir<'c, D>> {

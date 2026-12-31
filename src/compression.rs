@@ -13,7 +13,7 @@ use crate::lzfse::{unpack_lzfse, unpack_lzvn};
 use crate::{Device, Error, Result, Volume};
 
 pub(crate) const HEADER_XATTR: &str = "com.apple.decmpfs";
-const FORK_XATTR: &str = "com.apple.ResourceFork";
+pub(crate) const FORK_XATTR: &str = "com.apple.ResourceFork";
 const MAGIC: [u8; 4] = *b"fpmc";
 const HEADER: usize = 16;
 const CHUNK: usize = 65536;

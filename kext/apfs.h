@@ -60,6 +60,7 @@ struct apfs_attributes {
 	uint64_t id;
 	uint64_t parent;
 	uint64_t size;
+	uint64_t allocated;
 	uint64_t created;
 	uint64_t modified;
 	uint64_t changed;
@@ -167,6 +168,8 @@ int apfs_link(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id,
     uint64_t now);
 int apfs_write(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t offset, const void *data,
     size_t len, uint64_t now);
+int apfs_write_back(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t offset,
+    const void *data, size_t len, uint64_t modified, uint64_t now);
 int apfs_resize(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t size, uint64_t now);
 int apfs_punch_hole(struct apfs_fs *fs, const struct apfs_target *target, uint64_t id, uint64_t from, uint64_t to,
     uint64_t now);

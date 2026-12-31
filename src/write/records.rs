@@ -2,14 +2,13 @@ use alloc::vec::Vec;
 
 use super::files::{COMPRESSED, HAS_RESOURCE_FORK, NO_RESOURCE_FORK};
 use crate::block::{put_u16, put_u32, put_u64, u16_at, u32_at, u64_at, zeroed};
-use crate::file::{FIELD_DEVICE, FIELD_STREAM, name_hash};
+use crate::file::{FIELD_DEVICE, FIELD_SPARSE, FIELD_STREAM, name_hash};
 use crate::volume::RecordKey;
 use crate::{Error, Result};
 
 const INODE_SIZE: usize = 92;
 const ENTRY_SIZE: usize = 18;
 const FIELD_NAME: u8 = 4;
-const FIELD_SPARSE: u8 = 13;
 const FIELD_SIBLING: u8 = 1;
 const CHILDREN_INHERIT: u8 = 0x8;
 const DO_NOT_COPY: u8 = 0x2;

@@ -250,6 +250,7 @@ pub struct Attributes {
     id: u64,
     parent: u64,
     size: u64,
+    allocated: u64,
     created: u64,
     modified: u64,
     changed: u64,
@@ -587,6 +588,7 @@ pub unsafe extern "C" fn apfs_inode_open(
             id,
             parent: inode.parent,
             size: inode.size,
+            allocated: inode.allocated,
             created: inode.created,
             modified: inode.modified,
             changed: inode.changed,
@@ -903,6 +905,27 @@ pub extern "C" fn apfs_remove_tree(fs: &mut Fs, target: &Target, place: &Place, 
         fs.remove_tree(volume, directory, name, now).map_err(errno)
     };
     status(remove())
+}
+
+/// # Safety
+/// `data` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn apfs_write_back(
+    fs: &mut Fs,
+    target: &Target,
+    id: u64,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+    modified: u64,
+    now: u64,
+) -> c_int {
+    let data = unsafe { slice::from_raw_parts(data, len) };
+    let write = |volume| {
+        fs.write_back(volume, id, offset, data, modified, now)
+            .map_err(errno)
+    };
+    status(target.change().and_then(write))
 }
 
 /// # Safety
