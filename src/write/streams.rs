@@ -10,6 +10,7 @@ use crate::tree::Key;
 use crate::volume::RecordKey;
 use crate::{DeviceMut, Error, Result};
 
+const BAD_REFERENCE: Error = Error::Corrupt("block reference");
 const LENGTH: u64 = u64::MAX >> 8;
 const TWEAK: u64 = 1 << 56;
 const KIND_SHIFT: u32 = 60;
@@ -109,7 +110,13 @@ impl<D: DeviceMut> Filesystem<D> {
                 if extent.start >= to {
                     break;
                 }
-                if extent.start + extent.len > from {
+                let size = u64::from(self.container.block_size);
+                let last = extent.block.checked_add(extent.len / size);
+                let end = extent.start.checked_add(extent.len).filter(|_| {
+                    extent.len.is_multiple_of(size)
+                        && last.is_some_and(|last| last <= self.container.block_count)
+                });
+                if end.ok_or(Error::Corrupt("file extent"))? > from {
                     found.push(extent);
                 }
             } else if key > target {
@@ -152,9 +159,15 @@ impl<D: DeviceMut> Filesystem<D> {
 
     fn reference_before(&self, target: &Target, block: u64) -> Result<Option<Reference>> {
         let found = self.floor(target, &key(block, RecordKey::EXTENT_REF))?;
-        found
-            .map(|(key, val)| Reference::parse(&key, &val))
-            .transpose()
+        let Some((key, val)) = found else {
+            return Ok(None);
+        };
+        let found = Reference::parse(&key, &val)?;
+        let end = found.start.checked_add(found.len);
+        if end.is_none_or(|end| end > self.container.block_count) {
+            return Err(BAD_REFERENCE);
+        }
+        Ok(Some(found))
     }
 
     fn cut_reference(
@@ -203,7 +216,7 @@ impl<D: DeviceMut> Filesystem<D> {
             let stop = old.end().min(found.end());
             let update = self.cut_reference(target, &found, at, stop)?;
             let sum = Reference {
-                count: old.count + update.count,
+                count: old.count.checked_add(update.count).ok_or(BAD_REFERENCE)?,
                 ..old.cut(at, stop)
             };
             if sum.count != 0 {
@@ -253,7 +266,7 @@ impl<D: DeviceMut> Filesystem<D> {
             if let Some(found) = found.filter(|found| found.end() > at) {
                 let stop = change.end().min(found.end());
                 let mut middle = self.cut_reference(&mut target, &found, at, stop)?;
-                middle.count += delta;
+                middle.count = middle.count.checked_add(delta).ok_or(BAD_REFERENCE)?;
                 if middle.count != 0 {
                     self.put_reference(&mut target, &middle)?;
                 } else if middle.kind == NEW {
