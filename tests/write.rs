@@ -191,6 +191,10 @@ fn small_changes_stay_consistent() {
     };
     fs.set_attributes(0, id, &new, NOW).unwrap();
     step(&mut fs, "attributes");
+    fs.set_accessed(0, id, NOW + 1).unwrap();
+    let inode = fs.volume(0).unwrap().inode(id).unwrap();
+    assert_eq!((inode.accessed, inode.changed), (NOW + 1, NOW));
+    step(&mut fs, "access time");
     fs.remove(0, 2, "third", true, NOW).unwrap();
     fs.close().unwrap();
     image.check_with(&disk, "removed while open", "-cuw");

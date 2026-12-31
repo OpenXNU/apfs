@@ -592,6 +592,16 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    /// Unlike other attributes this does not change the time of the last change.
+    pub fn set_accessed(&mut self, volume: usize, id: u64, accessed: u64) -> Result<()> {
+        self.begin_small(volume, accessed)?;
+        let mut inode = self.inode_record(volume, id)?;
+        self.run(|fs| {
+            inode.set(InodeRecord::ACCESSED, accessed)?;
+            fs.put_inode(volume, &inode)
+        })
+    }
+
     fn file_stream(&mut self, volume: usize, inode: &InodeRecord) -> Result<Stream> {
         match inode.stream()? {
             Some(stream) => self.own_stream(volume, stream),
