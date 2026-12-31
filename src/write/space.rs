@@ -336,6 +336,15 @@ impl Space {
         if !infos.iter().all(in_pool) || !chunks.iter().all(good) {
             return Err(BAD);
         }
+        let free = u64_at(&raw, 72)?;
+        if chunks
+            .iter()
+            .map(|chunk| u64::from(chunk.free))
+            .sum::<u64>()
+            != free
+        {
+            return Err(BAD);
+        }
         let pool_queue = read_queue(&mut objects, &raw, POOL_QUEUE)?;
         let queue = read_queue(&mut objects, &raw, MAIN_QUEUE)?;
         check_queue(&pool_queue, (pool_base, pool_blocks))?;
@@ -351,7 +360,7 @@ impl Space {
         let pool_bitmap = Bitmap(pool);
         let used: u32 = pool_bitmap.0.iter().map(|byte| byte.count_ones()).sum();
         Ok(Self {
-            free: u64_at(&raw, 72)?,
+            free,
             chunks_per_info: u32_at(&raw, 40)? as usize,
             pool_base,
             pool_free: pool_blocks.checked_sub(u64::from(used)).ok_or(BAD)?,
