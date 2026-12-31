@@ -23,6 +23,8 @@ pub use overlay::Overlay;
 pub use volumes::{NewSecret, NewVolume};
 
 const RESERVED_BLOCKS: u64 = 64;
+const KEPT_SHARE: u64 = 128;
+const KEPT_BLOCKS: core::ops::RangeInclusive<u64> = 32..=512;
 const MAX_DIRTY_BLOCKS: usize = 4096;
 const WRITER: &[u8] = b"OpenXNU apfs 0.1";
 
@@ -139,7 +141,13 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn free_blocks(&self) -> u64 {
-        self.space.available()
+        let kept = RESERVED_BLOCKS + self.kept_blocks();
+        self.space.available().saturating_sub(kept)
+    }
+
+    fn kept_blocks(&self) -> u64 {
+        let share = self.container.block_count / KEPT_SHARE;
+        share.clamp(*KEPT_BLOCKS.start(), *KEPT_BLOCKS.end())
     }
 
     pub fn failure(&self) -> Option<Error> {
@@ -162,11 +170,15 @@ impl<D: DeviceMut> Filesystem<D> {
         if let Some(error) = self.read_only {
             return Err(error);
         }
-        if self.space.available() < blocks + RESERVED_BLOCKS {
+        let need = blocks + RESERVED_BLOCKS;
+        if self.space.available() < need {
             return Err(Error::NoSpace);
         }
-        if self.is_full() {
+        if self.is_full() || self.space.ready() < need {
             self.commit()?;
+        }
+        if self.space.ready() < need {
+            return Err(Error::NoSpace);
         }
         self.now = now;
         Ok(())
@@ -174,7 +186,12 @@ impl<D: DeviceMut> Filesystem<D> {
 
     fn begin(&mut self, volume: usize, now: u64, blocks: u64) -> Result<()> {
         self.check_writable(volume)?;
-        self.begin_container(now, blocks)
+        self.begin_container(now, blocks + self.kept_blocks())
+    }
+
+    fn begin_small(&mut self, volume: usize, now: u64) -> Result<()> {
+        self.check_writable(volume)?;
+        self.begin_container(now, 0)
     }
 
     fn run<T>(&mut self, change: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {

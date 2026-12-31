@@ -181,7 +181,7 @@ impl<D: DeviceMut> Filesystem<D> {
         keep: bool,
         now: u64,
     ) -> Result<u64> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let entry = self.volume(volume)?.lookup(directory, name)?;
         self.check_removable(volume, &entry)?;
         self.run(|fs| fs.remove_entry(volume, directory, &entry, keep))
@@ -276,7 +276,7 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn reclaim(&mut self, volume: usize, id: u64, now: u64) -> Result<()> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let entry = self.volume(volume)?.lookup(PRIVATE_DIR, &dead_name(id))?;
         self.run(|fs| fs.remove_entry(volume, PRIVATE_DIR, &entry, false))?;
         Ok(())
@@ -382,7 +382,7 @@ impl<D: DeviceMut> Filesystem<D> {
         replace: bool,
         now: u64,
     ) -> Result<Option<u64>> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let source = self.volume(volume)?.lookup(from, old)?;
         check_name(new)?;
         self.check_directory(volume, to)?;
@@ -421,7 +421,7 @@ impl<D: DeviceMut> Filesystem<D> {
         (right, right_name): (u64, &str),
         now: u64,
     ) -> Result<()> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let first = self.volume(volume)?.lookup(left, left_name)?;
         let second = self.volume(volume)?.lookup(right, right_name)?;
         if first.inode == second.inode {
@@ -504,7 +504,7 @@ impl<D: DeviceMut> Filesystem<D> {
         new: &Attributes,
         now: u64,
     ) -> Result<()> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let mut inode = self.inode_record(volume, id)?;
         let flags = match new.flags {
             Some(flags) if flags & COMPRESSED != 0 => {
@@ -584,6 +584,7 @@ impl<D: DeviceMut> Filesystem<D> {
         let blocks = data.len() as u64 / u64::from(self.container.block_size) + 2;
         self.begin(volume, now, blocks)?;
         let mut inode = self.check_file(volume, id)?;
+        self.check_decompression(volume, &inode, blocks)?;
         self.run(|fs| {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
@@ -651,6 +652,18 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    fn check_decompression(&self, volume: usize, inode: &InodeRecord, blocks: u64) -> Result<()> {
+        if inode.get32(InodeRecord::FLAGS)? & COMPRESSED == 0 {
+            return Ok(());
+        }
+        let size = self.volume(volume)?.inode(inode.id)?.size;
+        let plain = size.div_ceil(self.container.block_size.into());
+        if plain.saturating_add(blocks) > self.free_blocks() {
+            return Err(Error::NoSpace);
+        }
+        Ok(())
+    }
+
     fn decompress(&mut self, volume: usize, inode: &mut InodeRecord) -> Result<()> {
         const STEP: u64 = 1 << 20;
         if inode.get32(InodeRecord::FLAGS)? & COMPRESSED == 0 {
@@ -698,8 +711,9 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn resize(&mut self, volume: usize, id: u64, size: u64, now: u64) -> Result<()> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let mut inode = self.check_file(volume, id)?;
+        self.check_decompression(volume, &inode, 0)?;
         self.run(|fs| {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
@@ -716,8 +730,9 @@ impl<D: DeviceMut> Filesystem<D> {
         to: u64,
         now: u64,
     ) -> Result<()> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         let mut inode = self.check_file(volume, id)?;
+        self.check_decompression(volume, &inode, 0)?;
         self.run(|fs| {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
@@ -795,7 +810,7 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn remove_xattr(&mut self, volume: usize, id: u64, name: &str, now: u64) -> Result<()> {
-        self.begin(volume, now, 0)?;
+        self.begin_small(volume, now)?;
         self.volume(volume)?.xattr_source(id, name)?;
         self.run(|fs| {
             fs.drop_xattr(volume, id, name)?;

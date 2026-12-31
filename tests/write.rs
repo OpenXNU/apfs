@@ -899,6 +899,49 @@ fn fills_up_and_empties() {
 
 #[test]
 #[ignore = "needs MKAPFS and APFSCK"]
+fn a_full_disk_can_be_emptied_again_and_again() {
+    let (image, disk) = Image::new("refill", 24, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    for round in 0..6 {
+        let size = [3000, 9000, 300_000][round % 3];
+        let mut names = Vec::new();
+        loop {
+            let name = format!("a longer name to fill the tree {}", names.len());
+            let made = fs.create(0, 2, &name, &file(0o100644), NOW);
+            if made.is_ok() {
+                names.push(name);
+            }
+            match made.and_then(|id| fs.write(0, id, 0, &vec![5; size], NOW)) {
+                Ok(()) => {}
+                Err(error) => {
+                    assert_eq!(error, Error::NoSpace, "round {round}");
+                    break;
+                }
+            }
+            if names.len() % 700 == 0 && round % 3 == 0 {
+                fs.commit().unwrap();
+            }
+        }
+        for (index, name) in names.iter().enumerate() {
+            let left = fs.free_blocks();
+            let removed = fs.remove(0, 2, name, false, NOW).map(|_| ());
+            assert_eq!(
+                removed,
+                Ok(()),
+                "round {round}, file {index}, {left} blocks left, {:?}",
+                fs.failure()
+            );
+            if index % 50 == 0 && round % 2 == 0 {
+                fs.commit().unwrap();
+            }
+        }
+        fs.close().unwrap();
+        image.check(&disk, &format!("emptied {round}"));
+    }
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
 fn many_commits_keep_the_free_queues_small() {
     let path = std::env::temp_dir().join(format!("apfs-write-queues-{}", std::process::id()));
     let image = Image { path };

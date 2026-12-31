@@ -145,7 +145,7 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn delete_snapshot(&mut self, volume: usize, name: &str, now: u64) -> Result<()> {
-        self.begin(volume, now, 16)?;
+        self.begin_small(volume, now)?;
         let xid = self.find_snapshot(volume, name)?;
         self.run(|fs| fs.drop_snapshot(volume, xid, name))
     }

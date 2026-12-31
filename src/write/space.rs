@@ -142,6 +142,7 @@ pub(super) struct Space {
     infos: Vec<u64>,
     free: u64,
     queue: Queue,
+    waiting: u64,
     pool_base: u64,
     pool_blocks: u64,
     pool_free: u64,
@@ -336,12 +337,17 @@ impl Space {
             infos,
             chunks,
             queue,
+            waiting: 0,
             raw,
         })
     }
 
     pub fn available(&self) -> u64 {
         self.free + self.queue.total
+    }
+
+    pub fn ready(&self) -> u64 {
+        self.available().saturating_sub(self.waiting)
     }
 
     pub fn is_crowded(&self) -> bool {
@@ -501,6 +507,7 @@ impl Space {
             } else {
                 let next = self.fresh.range(at..end).next().map_or(end, |(s, _)| *s);
                 self.queue.add(xid, (at, next - at));
+                self.waiting += next - at;
                 at = next;
             }
         }
@@ -772,6 +779,7 @@ impl Space {
         self.put_queue(POOL_QUEUE, true)?;
         self.put_queue(MAIN_QUEUE, false)?;
         self.fresh.clear();
+        self.waiting = 0;
 
         let block = self.block_size as usize;
         let mut objects = Vec::new();
