@@ -12,8 +12,8 @@ mod volumes;
 
 use alloc::vec::Vec;
 
-use crate::block::{ObjectType, PHYSICAL, finish, put_u64, u32_at, u64_at};
-use crate::crypto::Xts;
+use crate::block::{ObjectType, PHYSICAL, finish, put_u64, seal, u32_at, u64_at};
+use crate::crypto::{Xts, first_unit};
 use crate::{Container, DeviceMut, Error, Result, Volume, omap};
 use node::Order;
 use space::{Run, Space};
@@ -149,7 +149,8 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn is_full(&self) -> bool {
-        self.space.is_crowded() || self.container.device.dirty_blocks() > MAX_DIRTY_BLOCKS
+        let dirty = self.container.device.dirty_blocks() + self.container.nodes.pending();
+        self.space.is_crowded() || dirty > MAX_DIRTY_BLOCKS
     }
 
     fn begin_container(&mut self, now: u64, blocks: u64) -> Result<()> {
@@ -206,6 +207,9 @@ impl<D: DeviceMut> Filesystem<D> {
 
     fn allocate(&mut self, owner: Owner, want: u64) -> Result<Run> {
         let run = self.space.allocate(&self.container, self.xid, want)?;
+        for block in run.0..run.0 + run.1 {
+            self.container.nodes.forget(block);
+        }
         self.count_blocks(owner, run.1, true)?;
         Ok(run)
     }
@@ -213,6 +217,7 @@ impl<D: DeviceMut> Filesystem<D> {
     fn free(&mut self, owner: Owner, run: Run) -> Result<()> {
         for block in run.0..run.0 + run.1 {
             self.container.device.forget(block);
+            self.container.nodes.forget(block);
         }
         self.space.free(&self.container, self.xid, run)?;
         self.count_blocks(owner, run.1, false)
@@ -311,6 +316,7 @@ impl<D: DeviceMut> Filesystem<D> {
         let map = self.map.clone();
         let old = u64_at(&self.superblock, 160)?;
         let block = self.put_object(Owner::Container, old, map, ObjectType::Omap)?;
+        self.seal_nodes()?;
         let data = &mut self.superblock;
         put_u64(data, 160, block)?;
         put_u64(data, 96, xid + 1)?;
@@ -333,6 +339,19 @@ impl<D: DeviceMut> Filesystem<D> {
         self.xid = xid + 1;
         self.container.xid = self.xid;
         self.dirty = false;
+        Ok(())
+    }
+
+    fn seal_nodes(&mut self) -> Result<()> {
+        for (block, pending) in self.container.nodes.take_pending() {
+            let mut data = pending.node.data.clone();
+            seal(&mut data)?;
+            if let Some(oid) = pending.key {
+                let key = self.container.keys.get(&oid).ok_or(Error::Locked)?;
+                key.encrypt(first_unit(block, self.container.block_size), &mut data)?;
+            }
+            self.container.device.put(block, data);
+        }
         Ok(())
     }
 

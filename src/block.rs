@@ -125,10 +125,24 @@ pub(crate) fn put_u64(data: &mut [u8], at: usize, value: u64) -> Result<()> {
 }
 
 pub(crate) fn finish(data: &mut [u8], oid: u64, xid: u64, kind: u32, subtype: u32) -> Result<()> {
+    put_header(data, oid, xid, kind, subtype)?;
+    seal(data)
+}
+
+pub(crate) fn put_header(
+    data: &mut [u8],
+    oid: u64,
+    xid: u64,
+    kind: u32,
+    subtype: u32,
+) -> Result<()> {
     put_u64(data, 8, oid)?;
     put_u64(data, 16, xid)?;
     put_u32(data, 24, kind)?;
-    put_u32(data, 28, subtype)?;
+    put_u32(data, 28, subtype)
+}
+
+pub(crate) fn seal(data: &mut [u8]) -> Result<()> {
     let sum = checksum(data.get(8..).unwrap_or_default());
     put_u64(data, 0, sum)
 }

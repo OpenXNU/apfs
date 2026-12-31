@@ -20,6 +20,7 @@ mod file;
 mod keybag;
 mod lzbitmap;
 mod lzfse;
+mod nodes;
 mod omap;
 mod seal;
 mod tree;

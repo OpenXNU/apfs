@@ -60,6 +60,7 @@ impl<D: DeviceMut> Filesystem<D> {
         state.data.clear();
         state.map.clear();
         self.container.keys.remove(&oid);
+        self.container.nodes.clear();
         if let Some(place) = self.container.volumes.get_mut(volume) {
             *place = 0;
         }

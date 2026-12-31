@@ -1,10 +1,11 @@
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use super::node::{Change, Layout, Order, Record, new_info, put_info};
 use super::{Filesystem, Owner};
-use crate::block::{self, ObjectType, PHYSICAL, finish, put_u32, put_u64, u64_at};
-use crate::crypto::first_unit;
+use crate::block::{self, ObjectType, PHYSICAL, put_header, put_u32, put_u64, u64_at};
+use crate::nodes::Pending;
 use crate::omap::{self, DELETED, ENCRYPTED, Mapping};
 use crate::tree::{MAX_DEPTH, Node, Shape, Space, Tree};
 use crate::{DeviceMut, Error, Result};
@@ -248,6 +249,9 @@ impl<D: DeviceMut> Filesystem<D> {
         change: &mut Change,
         root: bool,
     ) -> Result<Outcome> {
+        if let Some(outcome) = self.store_same_size(target, id, at, node, &splice, change)? {
+            return Ok(outcome);
+        }
         let mut records: Vec<Record<'_>> = Vec::with_capacity(node.count + splice.insert.len());
         for index in 0..node.count {
             if index == splice.at {
@@ -290,6 +294,42 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
+    fn store_same_size(
+        &mut self,
+        target: &Target,
+        id: u64,
+        at: &Mapping,
+        node: &Node,
+        splice: &Splice<'_>,
+        change: &Change,
+    ) -> Result<Option<Outcome>> {
+        let (1, [(key, val)]) = (splice.remove, &splice.insert[..]) else {
+            return Ok(None);
+        };
+        if node.is_root() && node.level > 0 && node.count == 1 {
+            return Ok(None);
+        }
+        let Some(mut data) = node.with_record(splice.at, key, val)? else {
+            return Ok(None);
+        };
+        if node.is_root() {
+            put_info(&mut data, &node.data, change)?;
+            let root = self.put_node(target, Some((id, at)), Node::parse_root(data)?)?;
+            return Ok(Some(Outcome::Replaced(alloc::vec![(Vec::new(), root)])));
+        }
+        let first = match splice.at {
+            0 => key,
+            _ => node.record(0)?.0,
+        };
+        let data = Node::parse(data, node.shape, false)?;
+        let new = self.put_node(target, Some((id, at)), data)?;
+        Ok(Some(if new == id && first == node.record(0)?.0 {
+            Outcome::Kept
+        } else {
+            Outcome::Replaced(alloc::vec![(first.to_vec(), new)])
+        }))
+    }
+
     fn store_pieces(
         &mut self,
         target: &Target,
@@ -311,7 +351,8 @@ impl<D: DeviceMut> Filesystem<D> {
             if old.is_none() {
                 change.nodes += 1;
             }
-            let id = self.put_node(target, old.take(), layout.encode(part)?, false)?;
+            let node = Node::parse(layout.encode(part)?, layout.shape, false)?;
+            let id = self.put_node(target, old.take(), node)?;
             pieces.push((first.to_vec(), id));
             rest = tail;
         }
@@ -354,7 +395,7 @@ impl<D: DeviceMut> Filesystem<D> {
             data = layout.encode(&parents.collect::<Vec<_>>())?;
         }
         put_info(&mut data, &node.data, change)?;
-        let root = self.put_node(target, Some((id, at)), data, true)?;
+        let root = self.put_node(target, Some((id, at)), Node::parse_root(data)?)?;
         Ok(Outcome::Replaced(alloc::vec![(Vec::new(), root)]))
     }
 
@@ -392,10 +433,9 @@ impl<D: DeviceMut> Filesystem<D> {
         &mut self,
         target: &Target,
         old: Option<(u64, &Mapping)>,
-        mut data: Vec<u8>,
-        root: bool,
+        mut node: Node,
     ) -> Result<u64> {
-        let kind = if root {
+        let kind = if node.is_root() {
             ObjectType::TreeRoot
         } else {
             ObjectType::TreeNode
@@ -412,29 +452,37 @@ impl<D: DeviceMut> Filesystem<D> {
                     block
                 }
             };
-            finish(&mut data, block, self.xid, PHYSICAL | kind, subtype)?;
-            self.container.device.put(block, data);
+            put_header(&mut node.data, block, self.xid, PHYSICAL | kind, subtype)?;
+            self.keep_node(block, node, None);
             return Ok(block);
         }
         let id = match old {
             Some((id, _)) => id,
             None => self.next_oid()?,
         };
-        let encrypted = self.key(target.owner)?.map_or(0, |_| block::ENCRYPTED);
-        finish(&mut data, id, self.xid, kind | encrypted, subtype)?;
+        let key = match target.owner {
+            Owner::Volume(index) if self.key(target.owner)?.is_some() => {
+                Some(self.state(index)?.oid)
+            }
+            _ => None,
+        };
+        let encrypted = key.map_or(0, |_| block::ENCRYPTED);
+        put_header(&mut node.data, id, self.xid, kind | encrypted, subtype)?;
         let place = old.filter(|(_, at)| at.xid == self.xid);
         let at = match place {
             Some((_, old)) => old.block,
             None => self.allocate(target.owner, 1)?.0,
         };
-        if let Some(key) = self.key(target.owner)? {
-            key.encrypt(first_unit(at, self.container.block_size), &mut data)?;
-        }
-        self.container.device.put(at, data);
+        self.keep_node(at, node, key);
         if place.is_none() {
             self.assign(target.owner, id, at)?;
         }
         Ok(id)
+    }
+
+    fn keep_node(&mut self, block: u64, node: Node, key: Option<u64>) {
+        let node = Arc::new(node);
+        self.container.nodes.put(block, Pending { node, key });
     }
 
     fn drop_node(&mut self, target: &Target, id: u64, block: u64) -> Result<()> {
@@ -524,7 +572,7 @@ impl<D: DeviceMut> Filesystem<D> {
             &new_info(block, flags, key, val)?,
             &Change::default(),
         )?;
-        self.put_node(target, None, data, true)
+        self.put_node(target, None, Node::parse_root(data)?)
     }
 }
 

@@ -55,6 +55,7 @@ impl<D: DeviceMut> Filesystem<D> {
         }
         let oid = self.state(volume)?.oid;
         self.container.keys.remove(&oid);
+        self.container.nodes.clear();
         Ok(())
     }
 

@@ -3,6 +3,7 @@ use alloc::vec::Vec;
 
 use crate::block::{ObjectType, array_at, checksum_valid, has_type, u32_at, u64_at, zeroed};
 use crate::crypto::Xts;
+use crate::nodes::Nodes;
 use crate::{Device, Error, Result, Volume, keybag, omap};
 
 const MAGIC: [u8; 4] = *b"NXSB";
@@ -20,6 +21,7 @@ pub struct Container<D> {
     pub(crate) volumes: Vec<u64>,
     pub(crate) keys: BTreeMap<u64, Xts>,
     pub(crate) keybag: (u64, u64),
+    pub(crate) nodes: Nodes,
     uuid: [u8; 16],
 }
 
@@ -47,6 +49,7 @@ impl<D: Device> Container<D> {
             volumes: Vec::new(),
             keys: BTreeMap::new(),
             keybag: (0, 0),
+            nodes: Nodes::new(block_size),
             uuid: [0; 16],
         };
         let block = container.latest_superblock()?;

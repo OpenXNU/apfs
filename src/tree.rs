@@ -1,4 +1,6 @@
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::block::{ObjectType, array_at, checksum_valid, has_type, u16_at, u32_at, u64_at};
 use crate::crypto::{Xts, first_unit};
@@ -45,7 +47,7 @@ impl<D> Clone for Tree<'_, D> {
 
 impl<D> Copy for Tree<'_, D> {}
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Shape {
     pub key_size: usize,
     pub val_size: usize,
@@ -58,6 +60,7 @@ pub(crate) struct Node {
     pub shape: Shape,
     pub level: u16,
     pub count: usize,
+    root: bool,
     fixed: bool,
     toc: usize,
     keys: usize,
@@ -86,6 +89,7 @@ impl Node {
             shape,
             level,
             count,
+            root,
             fixed,
             toc,
             keys,
@@ -112,7 +116,23 @@ impl Node {
         Ok(node)
     }
 
-    pub fn record(&self, index: usize) -> Result<(&[u8], Option<&[u8]>)> {
+    pub fn is_root(&self) -> bool {
+        self.root
+    }
+
+    fn fits_below(&self, parent: Option<&Self>) -> bool {
+        match parent {
+            Some(parent) => {
+                !self.root
+                    && self.shape == parent.shape
+                    && self.level.checked_add(1) == Some(parent.level)
+                    && self.count != 0
+            }
+            None => self.root,
+        }
+    }
+
+    fn place(&self, index: usize) -> Result<(Range<usize>, Option<Range<usize>>)> {
         const BAD: Error = Error::Corrupt("tree record bounds");
         if index >= self.count {
             return Err(BAD);
@@ -139,21 +159,45 @@ impl Node {
                 usize::from(u16_at(&self.data, at + 6)?),
             )
         };
-        let area = self.data.get(self.keys..self.end).ok_or(BAD)?;
-        let key = area
-            .get(usize::from(key_off)..)
-            .and_then(|tail| tail.get(..key_len))
-            .ok_or(BAD)?;
+        let key_at = self.keys + usize::from(key_off);
+        let key = key_at..key_at + key_len;
+        if key.end > self.end {
+            return Err(BAD);
+        }
         if val_off == NO_OFFSET {
             return Ok((key, None));
         }
-        let val = area
-            .len()
-            .checked_sub(usize::from(val_off))
-            .and_then(|start| area.get(start..))
-            .and_then(|tail| tail.get(..val_len))
-            .ok_or(BAD)?;
+        let val_at = self.end.checked_sub(usize::from(val_off));
+        let val_at = val_at.filter(|at| *at >= self.keys).ok_or(BAD)?;
+        let val = val_at..val_at + val_len;
+        if val.end > self.end {
+            return Err(BAD);
+        }
         Ok((key, Some(val)))
+    }
+
+    pub fn record(&self, index: usize) -> Result<(&[u8], Option<&[u8]>)> {
+        const BAD: Error = Error::Corrupt("tree record bounds");
+        let (key, val) = self.place(index)?;
+        let key = self.data.get(key).ok_or(BAD)?;
+        let val = val.map(|val| self.data.get(val).ok_or(BAD)).transpose()?;
+        Ok((key, val))
+    }
+
+    pub fn with_record(&self, index: usize, key: &[u8], val: &[u8]) -> Result<Option<Vec<u8>>> {
+        let (key_at, Some(val_at)) = self.place(index)? else {
+            return Ok(None);
+        };
+        if key_at.len() != key.len() || val_at.len() != val.len() {
+            return Ok(None);
+        }
+        let mut data = self.data.clone();
+        for (place, new) in [(key_at, key), (val_at, val)] {
+            data.get_mut(place)
+                .ok_or(Error::Corrupt("tree record bounds"))?
+                .copy_from_slice(new);
+        }
+        Ok(Some(data))
     }
 
     fn key<K: Key>(&self, index: usize) -> Result<K> {
@@ -184,13 +228,21 @@ impl Node {
 }
 
 impl<'c, D: Device> Tree<'c, D> {
-    fn load_child(&self, node: &Node, index: usize) -> Result<Node> {
+    fn child_number(&self, node: &Node, index: usize) -> Result<u64> {
         let child = node.child(index)?;
         let oid = match self.space {
             Space::Virtual { .. } if node.shape.hashed => self.root.checked_add(child),
             _ => Some(child),
         };
-        self.load(oid.ok_or(Error::Corrupt("tree node number"))?, Some(node))
+        oid.ok_or(Error::Corrupt("tree node number"))
+    }
+
+    fn load_child(&self, node: &Node, index: usize) -> Result<Arc<Node>> {
+        self.load(self.child_number(node, index)?, Some(node))
+    }
+
+    fn read(&self, oid: u64, parent: Option<&Node>) -> Result<Arc<Node>> {
+        self.read_at(&self.locate(oid)?, parent).map(Arc::new)
     }
 
     pub fn verify(
@@ -199,7 +251,7 @@ impl<'c, D: Device> Tree<'c, D> {
         mut visit: impl FnMut(&[u8], &[u8]) -> Result<()>,
     ) -> Result<u64> {
         const BAD: Error = Error::Corrupt("tree node hash");
-        let root = self.load(self.root, None)?;
+        let root = self.read(self.root, None)?;
         if !root.shape.hashed || hash(&root.data) != *root_hash {
             return Err(BAD);
         }
@@ -224,7 +276,7 @@ impl<'c, D: Device> Tree<'c, D> {
                 visit(key, val)?;
                 continue;
             }
-            let child = self.load_child(node, index)?;
+            let child = self.read(self.child_number(node, index)?, Some(node))?;
             if hash(&child.data) != array_at(val, 8)? {
                 return Err(BAD);
             }
@@ -255,12 +307,25 @@ impl<'c, D: Device> Tree<'c, D> {
         }
     }
 
-    pub fn load(&self, oid: u64, parent: Option<&Node>) -> Result<Node> {
+    pub fn load(&self, oid: u64, parent: Option<&Node>) -> Result<Arc<Node>> {
         let at = self.locate(oid)?;
         self.load_at(&at, parent)
     }
 
-    pub fn load_at(&self, at: &Mapping, parent: Option<&Node>) -> Result<Node> {
+    pub fn load_at(&self, at: &Mapping, parent: Option<&Node>) -> Result<Arc<Node>> {
+        if at.encrypted && !matches!(self.space, Space::Virtual { key: Some(_), .. }) {
+            return Err(Error::Locked);
+        }
+        let cached = self.container.nodes.get(at.block);
+        if let Some(node) = cached.filter(|node| node.fits_below(parent)) {
+            return Ok(node);
+        }
+        let node = Arc::new(self.read_at(at, parent)?);
+        self.container.nodes.remember(at.block, &node);
+        Ok(node)
+    }
+
+    fn read_at(&self, at: &Mapping, parent: Option<&Node>) -> Result<Node> {
         let mut data = self.container.read_block(at.block)?;
         if at.encrypted {
             let Space::Virtual { key: Some(key), .. } = self.space else {
@@ -282,7 +347,7 @@ impl<'c, D: Device> Tree<'c, D> {
         match parent {
             Some(parent) => {
                 let node = Node::parse(data, parent.shape, false)?;
-                if node.level.checked_add(1) != Some(parent.level) || node.count == 0 {
+                if !node.fits_below(Some(parent)) {
                     return Err(Error::Corrupt("tree node level"));
                 }
                 Ok(node)
@@ -332,7 +397,7 @@ impl<'c, D: Device> Tree<'c, D> {
 }
 
 struct Step {
-    node: Node,
+    node: Arc<Node>,
     slot: usize,
 }
 
