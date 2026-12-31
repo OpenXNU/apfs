@@ -715,9 +715,16 @@ op_open(struct vnop_open_args *ap)
 static struct timespec
 to_time(uint64_t nanoseconds)
 {
+	int64_t time = (int64_t)nanoseconds;
+	int64_t seconds = time / (int64_t)NSEC_PER_SEC;
+	int64_t rest = time % (int64_t)NSEC_PER_SEC;
+	if (rest < 0) {
+		seconds--;
+		rest += NSEC_PER_SEC;
+	}
 	return (struct timespec){
-		.tv_sec = (time_t)(nanoseconds / NSEC_PER_SEC),
-		.tv_nsec = (long)(nanoseconds % NSEC_PER_SEC),
+		.tv_sec = (time_t)seconds,
+		.tv_nsec = (long)rest,
 	};
 }
 
