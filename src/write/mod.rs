@@ -68,7 +68,9 @@ fn load_space<D: DeviceMut>(container: &Container<Overlay<D>>, superblock: &[u8]
 impl<D: DeviceMut> Filesystem<D> {
     pub fn open(device: D) -> Result<Self> {
         let mut container = Container::open(Overlay::new(device))?;
-        container.device.set_block_size(container.block_size);
+        container
+            .device
+            .set_size(container.block_size, container.block_count);
         let superblock = container.latest_superblock()?;
         let map = container.read_object(u64_at(&superblock, 160)?, ObjectType::Omap)?;
         let mut volumes = Vec::new();
@@ -322,7 +324,7 @@ impl<D: DeviceMut> Filesystem<D> {
         put_u64(data, 96, xid + 1)?;
         self.space.commit(&mut self.container, data, xid)?;
         self.container.device.write_back()?;
-        let device = self.container.device.device();
+        let device = &self.container.device;
         device.flush()?;
         finish(
             data,
@@ -333,8 +335,7 @@ impl<D: DeviceMut> Filesystem<D> {
         )?;
         let (base, count) = (u64_at(data, 112)?, u32_at(data, 104)?);
         let slot = (u32_at(data, 136)? + u32_at(data, 140)? - 1) % count;
-        let size = u64::from(self.container.block_size);
-        device.write_at((base + u64::from(slot)) * size, data)?;
+        device.write_through(base + u64::from(slot), data)?;
         device.flush()?;
         self.xid = xid + 1;
         self.container.xid = self.xid;
@@ -360,10 +361,9 @@ impl<D: DeviceMut> Filesystem<D> {
             return Ok(());
         }
         self.commit()?;
-        let device = self.container.device.device();
-        device.write_at(0, &self.superblock)?;
-        device.flush()?;
-        Ok(())
+        let device = &self.container.device;
+        device.write_through(0, &self.superblock)?;
+        device.flush()
     }
 
     fn next_oid(&mut self) -> Result<u64> {

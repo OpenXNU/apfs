@@ -238,11 +238,11 @@ impl<D: DeviceMut> Filesystem<D> {
             return Ok(());
         }
         let size = u64::from(self.container.block_size);
-        let device = self.container.device.device();
+        let device = &self.container.device;
         for (block, count) in self.stale.drain(..) {
-            device.write_at(block * size, &zeroed((count * size) as usize)?)?;
+            device.write_through(block, &zeroed((count * size) as usize)?)?;
         }
-        Ok(device.flush()?)
+        device.flush()
     }
 }
 

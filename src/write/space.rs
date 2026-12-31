@@ -286,20 +286,41 @@ impl Space {
         if !ordered || chunks.len() as u64 != u64_at(&raw, 56)? {
             return Err(BAD);
         }
+        let inside = |base: u64, len: u64| {
+            base.checked_add(len)
+                .is_some_and(|end| end <= container.block_count())
+        };
+        let (pool_base, pool_blocks) = (u64_at(&raw, 176)?, u64_at(&raw, 152)?);
+        let (ring, ring_blocks) = (u64_at(&raw, 168)?, u32_at(&raw, 164)?);
+        if !inside(pool_base, pool_blocks) || !inside(ring, ring_blocks.into()) {
+            return Err(BAD);
+        }
+        let in_pool = |at: &u64| (pool_base..pool_base + pool_blocks).contains(at);
+        let good = |chunk: &Chunk| {
+            chunk.free <= chunk.blocks
+                && chunk.blocks as usize <= block * 8
+                && inside(chunk.first, chunk.blocks.into())
+                && (chunk.bitmap_at == 0 || in_pool(&chunk.bitmap_at))
+        };
+        if !infos.iter().all(in_pool) || !chunks.iter().all(good) {
+            return Err(BAD);
+        }
         let pool_queue = read_queue(&mut objects, &raw, POOL_QUEUE)?;
         let queue = read_queue(&mut objects, &raw, MAIN_QUEUE)?;
-        let pool_blocks = u64_at(&raw, 152)?;
         let mut pool = Vec::new();
         for index in 0..u32_at(&raw, 160)? as usize {
             let slot = u16_at(&raw, u32_at(&raw, 328)? as usize + index * 2)?;
-            pool.extend(container.read_block(u64_at(&raw, 168)? + u64::from(slot))?);
+            if u32::from(slot) >= ring_blocks {
+                return Err(BAD);
+            }
+            pool.extend(container.read_block(ring + u64::from(slot))?);
         }
         let pool_bitmap = Bitmap(pool);
         let used: u32 = pool_bitmap.0.iter().map(|byte| byte.count_ones()).sum();
         Ok(Self {
             free: u64_at(&raw, 72)?,
             chunks_per_info: u32_at(&raw, 40)? as usize,
-            pool_base: u64_at(&raw, 176)?,
+            pool_base,
             pool_free: pool_blocks.checked_sub(u64::from(used)).ok_or(BAD)?,
             pool_blocks,
             pool_bitmap,

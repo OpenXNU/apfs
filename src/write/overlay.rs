@@ -1,11 +1,14 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::{Device, DeviceMut, ReadError, Result};
+use crate::{Device, DeviceMut, Error, ReadError, Result};
+
+const OUTSIDE: Error = Error::Corrupt("block address");
 
 pub struct Overlay<D> {
     device: D,
     block_size: u64,
+    block_count: u64,
     dirty: BTreeMap<u64, Vec<u8>>,
 }
 
@@ -14,12 +17,14 @@ impl<D> Overlay<D> {
         Self {
             device,
             block_size: 0,
+            block_count: 0,
             dirty: BTreeMap::new(),
         }
     }
 
-    pub(super) fn set_block_size(&mut self, size: u32) {
-        self.block_size = u64::from(size);
+    pub(super) fn set_size(&mut self, block_size: u32, block_count: u64) {
+        self.block_size = u64::from(block_size);
+        self.block_count = block_count;
     }
 
     pub(super) fn put(&mut self, block: u64, data: Vec<u8>) {
@@ -36,14 +41,25 @@ impl<D> Overlay<D> {
 }
 
 impl<D: DeviceMut> Overlay<D> {
-    pub(super) fn device(&self) -> &D {
-        &self.device
+    pub(super) fn write_through(&self, block: u64, data: &[u8]) -> Result<()> {
+        let blocks = (data.len() as u64).div_ceil(self.block_size);
+        let end = block.checked_add(blocks);
+        if end.is_none_or(|end| end > self.block_count) {
+            return Err(OUTSIDE);
+        }
+        Ok(self.device.write_at(block * self.block_size, data)?)
+    }
+
+    pub(super) fn flush(&self) -> Result<()> {
+        Ok(self.device.flush()?)
     }
 
     pub(super) fn write_back(&mut self) -> Result<()> {
         const MAX_RUN_BYTES: usize = 256 * 1024;
-        if self.dirty.is_empty() {
-            return Ok(());
+        match self.dirty.last_key_value() {
+            None => return Ok(()),
+            Some((last, _)) if *last >= self.block_count => return Err(OUTSIDE),
+            Some(_) => {}
         }
         let mut coalesced: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut cur_start: u64 = 0;

@@ -428,10 +428,9 @@ impl<D: DeviceMut> Filesystem<D> {
     fn write_blocks(&self, volume: usize, block: u64, crypto: u64, data: &[u8]) -> Result<()> {
         const AT_ONCE: usize = 1 << 17;
         let size = self.container.block_size;
-        let device = self.container.device.device();
-        let start = block * u64::from(size);
+        let device = &self.container.device;
         let Some(key) = self.key(Owner::Volume(volume))? else {
-            return Ok(device.write_at(start, data)?);
+            return device.write_through(block, data);
         };
         let mut buf = zeroed(data.len().min(AT_ONCE))?;
         for (index, part) in data.chunks(AT_ONCE).enumerate() {
@@ -439,7 +438,7 @@ impl<D: DeviceMut> Filesystem<D> {
             let out = buf.get_mut(..part.len()).ok_or(Error::Failed)?;
             out.copy_from_slice(part);
             key.encrypt(first_unit(crypto, size) + (done / UNIT) as u64, out)?;
-            device.write_at(start + done as u64, out)?;
+            device.write_through(block + done as u64 / u64::from(size), out)?;
         }
         Ok(())
     }
