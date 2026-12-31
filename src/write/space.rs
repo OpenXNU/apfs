@@ -156,15 +156,41 @@ pub(super) struct Space {
     others: Vec<Object>,
 }
 
+fn check_ring<D>(container: &Container<D>, base: u64, ring: [u32; 4]) -> Result<()> {
+    let [blocks, next, first, len] = ring;
+    let end = base.checked_add(blocks.into());
+    if end.is_none_or(|end| end > container.block_count)
+        || next >= blocks
+        || first >= blocks
+        || len > blocks
+    {
+        return Err(Error::Corrupt("checkpoint"));
+    }
+    Ok(())
+}
+
+fn check_queue(queue: &Queue, (base, blocks): Run) -> Result<()> {
+    let inside = |(&(_, start), &len): (&(u64, u64), &u64)| {
+        let end = start.checked_add(len);
+        len != 0 && start >= base && end.is_some_and(|end| end <= base + blocks)
+    };
+    if !queue.runs.iter().all(inside) {
+        return Err(Error::Corrupt("free queue"));
+    }
+    Ok(())
+}
+
 fn read_checkpoint<D: Device>(container: &Container<D>, nx: &[u8]) -> Result<Vec<Object>> {
     const BAD: Error = Error::Corrupt("checkpoint");
     let ring = u64::from(u32_at(nx, 104)?);
     let base = u64_at(nx, 112)?;
     let first = u64::from(u32_at(nx, 136)?);
     let len = u64::from(u32_at(nx, 140)?);
-    if ring == 0 || len > ring {
-        return Err(BAD);
-    }
+    let field = |at| u32_at(nx, at);
+    let descriptors = [field(104)?, field(128)?, field(136)?, field(140)?];
+    let data = [field(108)?, field(132)?, field(144)?, field(148)?];
+    check_ring(container, base, descriptors)?;
+    check_ring(container, u64_at(nx, 120)?, data)?;
     let mut objects = Vec::new();
     for index in 0..len.saturating_sub(1) {
         let map =
@@ -238,7 +264,11 @@ fn read_queue(objects: &mut Vec<Object>, raw: &[u8], at: usize) -> Result<Queue>
         }
     }
     queue.total = u64_at(raw, at)?;
-    if queue.runs.values().sum::<u64>() != queue.total {
+    let total = queue
+        .runs
+        .values()
+        .try_fold(0u64, |sum, len| sum.checked_add(*len));
+    if total != Some(queue.total) {
         return Err(Error::Corrupt("free queue count"));
     }
     Ok(queue)
@@ -308,6 +338,8 @@ impl Space {
         }
         let pool_queue = read_queue(&mut objects, &raw, POOL_QUEUE)?;
         let queue = read_queue(&mut objects, &raw, MAIN_QUEUE)?;
+        check_queue(&pool_queue, (pool_base, pool_blocks))?;
+        check_queue(&queue, (0, container.block_count))?;
         let mut pool = Vec::new();
         for index in 0..u32_at(&raw, 160)? as usize {
             let slot = u16_at(&raw, u32_at(&raw, 328)? as usize + index * 2)?;
