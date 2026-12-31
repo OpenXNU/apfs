@@ -899,6 +899,36 @@ fn fills_up_and_empties() {
 
 #[test]
 #[ignore = "needs MKAPFS and APFSCK"]
+fn a_hole_can_be_larger_than_the_disk() {
+    const FAR: u64 = 10_000_000_012;
+    let (image, disk) = Image::new("far", 16, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "far", &file(0o100644), NOW).unwrap();
+    for (offset, data) in [
+        (0, b"near"),
+        (FAR, b"far."),
+        (FAR / 2, b"half"),
+        (FAR, b"last"),
+    ] {
+        fs.write(0, id, offset, data, NOW).unwrap();
+        fs.commit().unwrap();
+        let volume = fs.volume(0).unwrap();
+        let mut read = [0; 4];
+        let inode = volume.inode(id).unwrap();
+        assert_eq!(volume.read(&inode, offset, &mut read).unwrap(), 4);
+        assert_eq!(&read, data);
+    }
+    fs.punch_hole(0, id, 0, FAR / 4096 * 4096, NOW).unwrap();
+    fs.resize(0, id, 5, NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "far");
+    fs.remove(0, 2, "far", false, NOW).unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "far removed");
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
 fn a_full_disk_can_be_emptied_again_and_again() {
     let (image, disk) = Image::new("refill", 24, &[]);
     let mut fs = Filesystem::open(Disk(&disk)).unwrap();

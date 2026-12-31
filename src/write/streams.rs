@@ -114,7 +114,8 @@ impl<D: DeviceMut> Filesystem<D> {
                 let last = extent.block.checked_add(extent.len / size);
                 let end = extent.start.checked_add(extent.len).filter(|_| {
                     extent.len.is_multiple_of(size)
-                        && last.is_some_and(|last| last <= self.container.block_count)
+                        && (extent.block == 0
+                            || last.is_some_and(|last| last <= self.container.block_count))
                 });
                 if end.ok_or(Error::Corrupt("file extent"))? > from {
                     found.push(extent);
