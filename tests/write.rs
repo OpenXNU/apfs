@@ -960,6 +960,45 @@ fn files_in_many_pieces_can_leave_a_full_disk() {
 
 #[test]
 #[ignore = "needs MKAPFS and APFSCK"]
+fn holes_can_be_punched_while_the_disk_stays_full() {
+    const BLOCK: u64 = 4096;
+    let (image, disk) = Image::new("holes", 256, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let id = fs.create(0, 2, "holes", &file(0o100644), NOW).unwrap();
+    let data = [5; 3 * 4096];
+    for index in 0..500 {
+        fs.write(0, id, index * 3 * BLOCK, &data, NOW).unwrap();
+    }
+    let mut files = 0;
+    let mut fill = |fs: &mut Filesystem<Disk>| {
+        loop {
+            files += 1;
+            let name = format!("fill-{files}");
+            let Ok(new) = fs.create(0, 2, &name, &file(0o100644), NOW) else {
+                break;
+            };
+            let mut at = 0;
+            while fs.write(0, new, at, &[9; 1 << 16], NOW).is_ok() {
+                at += 1 << 16;
+            }
+            if fs.write(0, new, at, &[9; 4096], NOW).is_err() && at == 0 {
+                break;
+            }
+        }
+    };
+    fill(&mut fs);
+    for index in 0..500 {
+        let at = index * 3 * BLOCK;
+        let punched = fs.punch_hole(0, id, at, at + 2 * BLOCK, NOW);
+        assert_eq!(punched, Ok(()), "{index}, {} blocks left", fs.free_blocks());
+        fill(&mut fs);
+    }
+    fs.close().unwrap();
+    image.check(&disk, "holes punched");
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
 fn a_full_disk_can_be_emptied_again_and_again() {
     let (image, disk) = Image::new("refill", 24, &[]);
     let mut fs = Filesystem::open(Disk(&disk)).unwrap();
