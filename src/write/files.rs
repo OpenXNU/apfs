@@ -184,7 +184,53 @@ impl<D: DeviceMut> Filesystem<D> {
         self.begin_small(volume, now)?;
         let entry = self.volume(volume)?.lookup(directory, name)?;
         self.check_removable(volume, &entry)?;
-        self.run(|fs| fs.remove_entry(volume, directory, &entry, keep))
+        let slowly = !keep && self.is_in_pieces(volume, &entry)?;
+        let id = self.run(|fs| fs.remove_entry(volume, directory, &entry, keep || slowly))?;
+        if slowly {
+            match self.reclaim(volume, id, now) {
+                Ok(()) | Err(Error::NoSpace) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(id)
+    }
+
+    fn is_in_pieces(&self, volume: usize, entry: &DirEntry) -> Result<bool> {
+        if entry.kind != FileKind::Regular {
+            return Ok(false);
+        }
+        let inode = self.inode_record(volume, entry.inode)?;
+        let Some(stream) = inode.stream()?.filter(|stream| stream.size != 0) else {
+            return Ok(false);
+        };
+        Ok(inode.get32(InodeRecord::LINKS)? <= 1
+            && self.next_pieces(volume, stream.id, 0, u64::MAX)?.is_some())
+    }
+
+    fn free_slowly(&mut self, volume: usize, id: u64, from: u64, to: u64, now: u64) -> Result<()> {
+        let block = u64::from(self.container.block_size);
+        let Some(mut at) = from.checked_next_multiple_of(block) else {
+            return Ok(());
+        };
+        loop {
+            self.begin_small(volume, now)?;
+            let mut inode = self.inode_record(volume, id)?;
+            let Some(mut stream) = inode.stream()? else {
+                return Ok(());
+            };
+            if self.stream_users(volume, stream.id)? > 1 {
+                return Ok(());
+            }
+            let Some(stop) = self.next_pieces(volume, stream.id, at, to)? else {
+                return Ok(());
+            };
+            self.run(|fs| {
+                fs.punch_stream(volume, &mut stream, at, stop)?;
+                inode.set_stream(&stream)?;
+                fs.put_inode(volume, &inode)
+            })?;
+            at = stop;
+        }
     }
 
     fn check_removable(&self, volume: usize, entry: &DirEntry) -> Result<()> {
@@ -276,8 +322,9 @@ impl<D: DeviceMut> Filesystem<D> {
     }
 
     pub fn reclaim(&mut self, volume: usize, id: u64, now: u64) -> Result<()> {
-        self.begin_small(volume, now)?;
         let entry = self.volume(volume)?.lookup(PRIVATE_DIR, &dead_name(id))?;
+        self.free_slowly(volume, id, 0, u64::MAX, now)?;
+        self.begin_small(volume, now)?;
         self.run(|fs| fs.remove_entry(volume, PRIVATE_DIR, &entry, false))?;
         Ok(())
     }
@@ -582,9 +629,10 @@ impl<D: DeviceMut> Filesystem<D> {
         now: u64,
     ) -> Result<()> {
         let blocks = data.len() as u64 / u64::from(self.container.block_size) + 2;
+        let blocks = blocks + blocks / 4;
         self.begin(volume, now, blocks)?;
         let mut inode = self.check_file(volume, id)?;
-        self.check_decompression(volume, &inode, blocks)?;
+        self.begin_rewrite(volume, &inode, blocks, now)?;
         self.run(|fs| {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
@@ -605,6 +653,10 @@ impl<D: DeviceMut> Filesystem<D> {
         self.check_free_name(volume, directory, name)?;
         let mut source = self.inode_record(volume, id)?;
         let is_directory = source.is_dir()?;
+        if let Some(stream) = source.stream()? {
+            let extents = self.count_extents(volume, stream.id)?;
+            self.begin(volume, now, extents)?;
+        }
         if !matches!(source.mode()? >> 12, 4 | 8 | 10) {
             return Err(Error::InvalidName);
         }
@@ -652,16 +704,29 @@ impl<D: DeviceMut> Filesystem<D> {
         })
     }
 
-    fn check_decompression(&self, volume: usize, inode: &InodeRecord, blocks: u64) -> Result<()> {
-        if inode.get32(InodeRecord::FLAGS)? & COMPRESSED == 0 {
+    fn begin_rewrite(
+        &mut self,
+        volume: usize,
+        inode: &InodeRecord,
+        blocks: u64,
+        now: u64,
+    ) -> Result<()> {
+        const RECORDS_SHARE: u64 = 32;
+        let mut need = 0;
+        if inode.get32(InodeRecord::FLAGS)? & COMPRESSED != 0 {
+            let size = self.volume(volume)?.inode(inode.id)?.size;
+            let plain = size.div_ceil(self.container.block_size.into());
+            need += plain + plain / RECORDS_SHARE;
+        }
+        if let Some(stream) = inode.stream()?
+            && self.stream_users(volume, stream.id)? > 1
+        {
+            need += self.count_extents(volume, stream.id)?;
+        }
+        if need == 0 {
             return Ok(());
         }
-        let size = self.volume(volume)?.inode(inode.id)?.size;
-        let plain = size.div_ceil(self.container.block_size.into());
-        if plain.saturating_add(blocks) > self.free_blocks() {
-            return Err(Error::NoSpace);
-        }
-        Ok(())
+        self.begin(volume, now, need.saturating_add(blocks))
     }
 
     fn decompress(&mut self, volume: usize, inode: &mut InodeRecord) -> Result<()> {
@@ -712,8 +777,11 @@ impl<D: DeviceMut> Filesystem<D> {
 
     pub fn resize(&mut self, volume: usize, id: u64, size: u64, now: u64) -> Result<()> {
         self.begin_small(volume, now)?;
+        self.check_file(volume, id)?;
+        self.free_slowly(volume, id, size, u64::MAX, now)?;
+        self.begin_small(volume, now)?;
         let mut inode = self.check_file(volume, id)?;
-        self.check_decompression(volume, &inode, 0)?;
+        self.begin_rewrite(volume, &inode, 0, now)?;
         self.run(|fs| {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;
@@ -731,8 +799,11 @@ impl<D: DeviceMut> Filesystem<D> {
         now: u64,
     ) -> Result<()> {
         self.begin_small(volume, now)?;
+        self.check_file(volume, id)?;
+        self.free_slowly(volume, id, from, to, now)?;
+        self.begin_small(volume, now)?;
         let mut inode = self.check_file(volume, id)?;
-        self.check_decompression(volume, &inode, 0)?;
+        self.begin_rewrite(volume, &inode, 0, now)?;
         self.run(|fs| {
             fs.decompress(volume, &mut inode)?;
             let mut stream = fs.file_stream(volume, &inode)?;

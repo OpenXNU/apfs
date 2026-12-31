@@ -639,10 +639,40 @@ impl<D: DeviceMut> Filesystem<D> {
         }
     }
 
+    pub(super) fn stream_users(&self, volume: usize, id: u64) -> Result<u32> {
+        let count = self.find(&self.records(volume)?, &key(id, RecordKey::STREAM))?;
+        count.map_or(Ok(1), |val| u32_at(&val, 0))
+    }
+
+    pub(super) fn count_extents(&self, volume: usize, id: u64) -> Result<u64> {
+        let (mut at, mut count) = (0, 0);
+        loop {
+            let found = self.extents(volume, id, at, u64::MAX)?;
+            let Some(last) = found.last() else {
+                return Ok(count);
+            };
+            at = last.start + last.len;
+            count += found.len() as u64;
+        }
+    }
+
+    pub(super) fn next_pieces(
+        &self,
+        volume: usize,
+        id: u64,
+        from: u64,
+        to: u64,
+    ) -> Result<Option<u64>> {
+        const PIECES: usize = 32;
+        let found = self.extents(volume, id, from, to)?;
+        let mut pieces = found.iter().filter(|extent| extent.block != 0);
+        let last = pieces.nth(PIECES - 1).map(|last| last.start + last.len);
+        Ok(last.filter(|last| *last < to && pieces.next().is_some()))
+    }
+
     pub(super) fn own_stream(&mut self, volume: usize, stream: Stream) -> Result<Stream> {
         let at = key(stream.id, RecordKey::STREAM);
-        let count = self.find(&self.records(volume)?, &at)?;
-        let count = count.map_or(Ok(1), |val| u32_at(&val, 0))?;
+        let count = self.stream_users(volume, stream.id)?;
         if count <= 1 {
             return Ok(stream);
         }

@@ -929,6 +929,33 @@ fn a_hole_can_be_larger_than_the_disk() {
 
 #[test]
 #[ignore = "needs MKAPFS and APFSCK"]
+fn files_in_many_pieces_can_leave_a_full_disk() {
+    const BLOCK: u64 = 4096;
+    let (image, disk) = Image::new("pieces", 256, &[]);
+    let mut fs = Filesystem::open(Disk(&disk)).unwrap();
+    let names = ["removed", "cut", "punched"];
+    let ids = names.map(|name| fs.create(0, 2, name, &file(0o100644), NOW).unwrap());
+    let mut pieces = 0;
+    while ids
+        .iter()
+        .all(|id| fs.write(0, *id, pieces * BLOCK, &[7; 4096], NOW).is_ok())
+    {
+        pieces += 1;
+    }
+    assert_eq!(fs.failure(), None);
+    assert!(pieces > 15_000, "{pieces}");
+    fs.commit().unwrap();
+    fs.remove(0, 2, names[0], false, NOW).unwrap();
+    fs.resize(0, ids[1], 5, NOW).unwrap();
+    fs.punch_hole(0, ids[2], BLOCK, pieces * BLOCK, NOW)
+        .unwrap();
+    fs.close().unwrap();
+    image.check(&disk, "pieces removed");
+    assert!(fs.free_blocks() > pieces * 2, "{}", fs.free_blocks());
+}
+
+#[test]
+#[ignore = "needs MKAPFS and APFSCK"]
 fn a_full_disk_can_be_emptied_again_and_again() {
     let (image, disk) = Image::new("refill", 24, &[]);
     let mut fs = Filesystem::open(Disk(&disk)).unwrap();
