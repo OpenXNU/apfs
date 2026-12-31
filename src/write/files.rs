@@ -628,6 +628,7 @@ impl<D: DeviceMut> Filesystem<D> {
         modified: u64,
         now: u64,
     ) -> Result<()> {
+        self.check_size(offset.checked_add(data.len() as u64))?;
         let blocks = data.len() as u64 / u64::from(self.container.block_size) + 2;
         let blocks = blocks + blocks / 4;
         self.begin(volume, now, blocks)?;
@@ -775,7 +776,17 @@ impl<D: DeviceMut> Filesystem<D> {
         self.put_inode(volume, inode)
     }
 
+    fn check_size(&self, size: Option<u64>) -> Result<()> {
+        let end =
+            size.and_then(|size| size.checked_next_multiple_of(self.container.block_size.into()));
+        if end.is_none_or(|end| end >= i64::MAX as u64) {
+            return Err(Error::TooLarge);
+        }
+        Ok(())
+    }
+
     pub fn resize(&mut self, volume: usize, id: u64, size: u64, now: u64) -> Result<()> {
+        self.check_size(Some(size))?;
         self.begin_small(volume, now)?;
         self.check_file(volume, id)?;
         self.free_slowly(volume, id, size, u64::MAX, now)?;

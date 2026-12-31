@@ -492,7 +492,7 @@ impl<D: DeviceMut> Filesystem<D> {
         let end = offset
             .checked_add(data.len() as u64)
             .filter(|end| *end < i64::MAX as u64)
-            .ok_or(Error::NoSpace)?;
+            .ok_or(Error::TooLarge)?;
         let first = offset - offset % size;
         let last = end.next_multiple_of(size);
         if first > stream.size && !stream.size.is_multiple_of(size) {
@@ -596,7 +596,7 @@ impl<D: DeviceMut> Filesystem<D> {
         let end = size
             .checked_next_multiple_of(block)
             .filter(|end| *end < i64::MAX as u64);
-        let end = end.ok_or(Error::NoSpace)?;
+        let end = end.ok_or(Error::TooLarge)?;
         if size < stream.size {
             self.punch(volume, stream, end, u64::MAX)?;
             stream.allocated = stream.allocated.min(end);

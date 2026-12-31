@@ -918,6 +918,10 @@ fn a_hole_can_be_larger_than_the_disk() {
         assert_eq!(volume.read(&inode, offset, &mut read).unwrap(), 4);
         assert_eq!(&read, data);
     }
+    for end in [i64::MAX as u64, u64::MAX] {
+        assert_eq!(fs.write(0, id, end, b"x", NOW), Err(Error::TooLarge));
+        assert_eq!(fs.resize(0, id, end, NOW), Err(Error::TooLarge));
+    }
     fs.punch_hole(0, id, 0, FAR / 4096 * 4096, NOW).unwrap();
     fs.resize(0, id, 5, NOW).unwrap();
     fs.close().unwrap();

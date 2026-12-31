@@ -21,6 +21,7 @@ const EEXIST: c_int = 17;
 const ENOTDIR: c_int = 20;
 const EISDIR: c_int = 21;
 const EINVAL: c_int = 22;
+const EFBIG: c_int = 27;
 const ENOSPC: c_int = 28;
 const EROFS: c_int = 30;
 const ENOTSUP: c_int = 45;
@@ -287,6 +288,7 @@ fn errno(error: Error) -> c_int {
         Error::IsDirectory => EISDIR,
         Error::InvalidName => EINVAL,
         Error::NoSpace => ENOSPC,
+        Error::TooLarge => EFBIG,
         Error::ReadOnly => EROFS,
         Error::Locked => ENEEDAUTH,
         Error::WrongSecret => EAUTH,
